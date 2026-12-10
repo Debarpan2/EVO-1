@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   ChevronDown,
@@ -39,7 +39,7 @@ interface MissionAndFaqSectionProps {
 
 const SDG_ICONS = [Globe2, Recycle, Leaf, Waves];
 
-export function MissionAndFaqSection({
+export const MissionAndFaqSection = memo(function MissionAndFaqSection({
   language,
   totalScans = 0,
   distinctCategoriesCount = 0,
@@ -213,16 +213,11 @@ export function MissionAndFaqSection({
           </LayoutGroup>
         </div>
 
-        <AnimatePresence mode="wait">
-          {activeTab === "mission" ? (
-            <motion.div
-              key="mission-overview"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.18, ease: ECO_EASE }}
-              className="mt-5 space-y-6"
-            >
+        {activeTab === "mission" ? (
+          <div
+            key="mission-overview"
+            className="eco-tab-enter mt-5 space-y-6"
+          >
               {/* Starter Sustainability Missions (Genuine Local Progress) */}
               <div
                 data-testid="starter-missions-card"
@@ -398,16 +393,12 @@ export function MissionAndFaqSection({
                   })}
                 </div>
               </div>
-            </motion.div>
-          ) : (
-            <motion.div
-              key="mission-faq"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.18, ease: ECO_EASE }}
-              className="mt-5 grid grid-cols-1 gap-6 lg:grid-cols-12"
-            >
+          </div>
+        ) : (
+          <div
+            key="mission-faq"
+            className="eco-tab-enter mt-5 grid grid-cols-1 gap-6 lg:grid-cols-12"
+          >
               <div className="flex flex-col justify-between rounded-2xl border border-[var(--eco-border)] bg-[var(--eco-surface)] p-5 lg:col-span-4">
                 <div>
                   <h2 className="font-display text-xl font-medium text-[var(--eco-ink-deep)]">
@@ -494,10 +485,9 @@ export function MissionAndFaqSection({
                   );
                 })}
               </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
+          </div>
+        )}
       </div>
     </section>
   );
-}
+});

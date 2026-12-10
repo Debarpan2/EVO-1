@@ -12,6 +12,7 @@ export interface GeminiServerPerfMetadata {
   geminiApiMs?: number;
   cacheHit?: boolean;
   modelUsed?: string;
+  activeSlot?: number | null;
   modelVersion?: string;
   responseId?: string;
   finishReason?: string;

@@ -25,12 +25,194 @@ import {
   createAnnotatedImageBlob,
   resolveAnnotatedFilename,
 } from "../utils/createAnnotatedImage";
+import { stripImageMetadataBlob } from "../utils/stripImageMetadata";
 
 export const SUPABASE_SCANS_BUCKET = "EVO-Scans";
 export const SUPABASE_SCAN_RECORDS_TABLE = "scan_records";
 export const RESUMABLE_UPLOAD_THRESHOLD_BYTES = 6 * 1024 * 1024;
 export const MAX_SCAN_UPLOAD_BYTES = 10 * 1024 * 1024;
 export const SIGNED_URL_TTL_SECONDS = 3600;
+export const CLOUD_SCANS_CACHE_TTL_MS = 5 * 60 * 1000;
+
+/**
+ * Validates that a Supabase storage path is strictly confined to the authenticated
+ * user's folder (`${userId}/...`) with zero path traversal segments, backslashes,
+ * empty segments, or control characters.
+ */
+export function isSafeUserScopedStoragePath(storagePath: string, userId: string): boolean {
+  if (!storagePath || !userId) return false;
+  if (
+    storagePath.includes("\\") ||
+    storagePath.includes("\0") ||
+    /[\r\n]/.test(storagePath) ||
+    storagePath.startsWith("/") ||
+    storagePath.includes("//")
+  ) {
+    return false;
+  }
+  const segments = storagePath.split("/");
+  if (segments.length < 2) return false;
+  if (segments[0] !== userId) return false;
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") return false;
+  }
+  return true;
+}
+
+export interface UserScopedCacheEntry<T> {
+  userId: string;
+  cachedAtMs: number;
+  value: T;
+}
+
+export interface UserScopedRequestCache<T extends { ok: boolean; userId?: string }> {
+  getOrFetch: (options: {
+    forceRefresh?: boolean;
+    resolveUser: () => Promise<{ ok: true; userId: string } | { ok: false; result: T }>;
+    fetcher: (userId: string) => Promise<T>;
+  }) => Promise<T>;
+  invalidate: () => void;
+  getSnapshot: () => {
+    hasEntry: boolean;
+    userId: string | null;
+    cachedAtMs: number | null;
+    generation: number;
+    hasInflight: boolean;
+  };
+}
+
+/**
+ * Per-user TTL request cache with:
+ * - Strict userId isolation (switching accounts immediately discards previous user's cache)
+ * - Monotonic generation counter (in-flight requests started before save/delete/sign-out
+ *   never write stale results back into the cache after invalidation)
+ * - In-flight request deduplication for both standard reads and simultaneous force refreshes
+ */
+export function createUserScopedRequestCache<
+  T extends { ok: boolean; userId?: string },
+>(ttlMs: number, nowFn: () => number = () => Date.now()): UserScopedRequestCache<T> {
+  let entry: UserScopedCacheEntry<T> | null = null;
+  let generation = 0;
+  let inflightStandard: { generation: number; promise: Promise<T> } | null = null;
+  let inflightForced: { generation: number; promise: Promise<T> } | null = null;
+
+  const invalidate = () => {
+    generation += 1;
+    entry = null;
+    inflightStandard = null;
+    inflightForced = null;
+  };
+
+  const getOrFetch: UserScopedRequestCache<T>["getOrFetch"] = async ({
+    forceRefresh = false,
+    resolveUser,
+    fetcher,
+  }) => {
+    const startGen = generation;
+
+    if (forceRefresh) {
+      if (inflightForced && inflightForced.generation === startGen) {
+        return inflightForced.promise;
+      }
+    } else if (inflightStandard && inflightStandard.generation === startGen) {
+      return inflightStandard.promise;
+    }
+
+    const execute = async (): Promise<T> => {
+      const resolved = await resolveUser();
+      if (!resolved.ok) {
+        return resolved.result;
+      }
+
+      const activeUserId = resolved.userId;
+
+      // Never allow another user's cached records to remain in memory
+      if (entry && entry.userId !== activeUserId) {
+        entry = null;
+      }
+
+      if (
+        !forceRefresh &&
+        generation === startGen &&
+        entry &&
+        entry.userId === activeUserId &&
+        nowFn() - entry.cachedAtMs < ttlMs
+      ) {
+        return entry.value;
+      }
+
+      const result = await fetcher(activeUserId);
+
+      // Only cache successful responses if no invalidation/sign-out/mutation occurred mid-flight
+      if (result.ok && generation === startGen) {
+        entry = {
+          userId: activeUserId,
+          cachedAtMs: nowFn(),
+          value: result,
+        };
+      }
+
+      return result;
+    };
+
+    const promise = execute().finally(() => {
+      if (forceRefresh) {
+        if (inflightForced?.promise === promise) {
+          inflightForced = null;
+        }
+      } else if (inflightStandard?.promise === promise) {
+        inflightStandard = null;
+      }
+    });
+
+    if (forceRefresh) {
+      inflightForced = { generation: startGen, promise };
+    } else {
+      inflightStandard = { generation: startGen, promise };
+    }
+
+    return promise;
+  };
+
+  return {
+    getOrFetch,
+    invalidate,
+    getSnapshot: () => ({
+      hasEntry: entry !== null,
+      userId: entry?.userId ?? null,
+      cachedAtMs: entry?.cachedAtMs ?? null,
+      generation,
+      hasInflight: inflightStandard !== null || inflightForced !== null,
+    }),
+  };
+}
+
+const savedCloudScansRequestCache = createUserScopedRequestCache<FetchSavedScansResult>(
+  CLOUD_SCANS_CACHE_TTL_MS
+);
+
+export function invalidateSavedCloudScansCache(): void {
+  savedCloudScansRequestCache.invalidate();
+}
+
+export function getSavedCloudScansCacheSnapshot(): {
+  hasEntry: boolean;
+  userId: string | null;
+  recordCount: number;
+  cachedAtMs: number | null;
+  generation: number;
+  hasInflight: boolean;
+} {
+  const snap = savedCloudScansRequestCache.getSnapshot();
+  return {
+    hasEntry: snap.hasEntry,
+    userId: snap.userId,
+    recordCount: 0,
+    cachedAtMs: snap.cachedAtMs,
+    generation: snap.generation,
+    hasInflight: snap.hasInflight,
+  };
+}
 
 export const ALLOWED_SCAN_MIME_TYPES: ReadonlySet<string> = new Set([
   "image/jpeg",
@@ -1016,6 +1198,7 @@ export async function persistScanToSupabase(params: {
   annotatedBlob?: Blob;
   annotatedFilename?: string;
   generateAnnotatedImage?: typeof createAnnotatedImageBlob;
+  sanitizeOriginalImage?: typeof stripImageMetadataBlob;
 }): Promise<PersistScanResult> {
   const {
     session,
@@ -1026,6 +1209,7 @@ export async function persistScanToSupabase(params: {
     annotatedBlob: providedAnnotatedBlob,
     annotatedFilename: providedAnnotatedFilename,
     generateAnnotatedImage = createAnnotatedImageBlob,
+    sanitizeOriginalImage = stripImageMetadataBlob,
   } = params;
 
   if (!isSuccessfulScanSession(session)) {
@@ -1110,7 +1294,21 @@ export async function persistScanToSupabase(params: {
     };
   }
 
-  const mimeType = resolveUploadMimeType(blob, filename);
+  const rawMimeType = resolveUploadMimeType(blob, filename);
+  // Step 2b: Strip EXIF/GPS/XMP/IPTC metadata from the original photo before cloud storage
+  // while leaving the caller's Blob untouched for UI previews.
+  let sanitizedOriginalBlob: Blob = blob;
+  let mimeType: string = rawMimeType;
+  try {
+    const stripped = await sanitizeOriginalImage(blob, rawMimeType);
+    if (stripped.blob && stripped.blob.size > 0 && stripped.blob.size <= MAX_SCAN_UPLOAD_BYTES) {
+      sanitizedOriginalBlob = stripped.blob;
+      mimeType = resolveUploadMimeType(stripped.blob, filename);
+    }
+  } catch {
+    // Fall back safely only if sanitization throws unexpectedly; validation already passed above
+  }
+
   const originalStoragePath = buildScanStoragePath(
     auth.userId,
     batchId,
@@ -1126,11 +1324,11 @@ export async function persistScanToSupabase(params: {
     "annotated"
   );
 
-  // Step 3a: Upload untouched original photograph
+  // Step 3a: Upload EXIF-stripped original photograph
   const origUpload = await uploadObjectToEvoScans({
     auth,
     objectPath: originalStoragePath,
-    blob,
+    blob: sanitizedOriginalBlob,
     contentType: mimeType,
   });
   if (!origUpload.ok) {
@@ -1167,7 +1365,7 @@ export async function persistScanToSupabase(params: {
   const detectionsPayload = buildSupabaseDetectionsPayload(session, {
     filename: sanitizeUploadFilename(filename, mimeType),
     mimeType,
-    fileSizeBytes: blob.size,
+    fileSizeBytes: sanitizedOriginalBlob.size,
   });
 
   try {
@@ -1181,7 +1379,7 @@ export async function persistScanToSupabase(params: {
         original_file_name: detectionsPayload.filename,
         mime_type: mimeType,
         annotated_mime_type: annotatedMimeType,
-        file_size_bytes: blob.size,
+        file_size_bytes: sanitizedOriginalBlob.size,
         annotated_file_size_bytes: annotatedBlob.size,
         scanner_mode: scannerMode,
         detections: detectionsPayload,
@@ -1238,6 +1436,8 @@ export async function persistScanToSupabase(params: {
         detections: detectionsPayload.objects,
       };
 
+    invalidateSavedCloudScansCache();
+
     return {
       ok: true,
       record: normalized,
@@ -1264,16 +1464,39 @@ export async function persistScanToSupabase(params: {
   }
 }
 
-export async function fetchSavedCloudScans(): Promise<FetchSavedScansResult> {
-  const auth = await ensureSupabaseSession();
-  if (!auth.ok) {
-    return {
-      ok: false,
-      reason: auth.reason,
-      message: auth.message,
-      errorDetails: auth.errorDetails,
-    };
-  }
+export async function fetchSavedCloudScans(options?: {
+  forceRefresh?: boolean;
+}): Promise<FetchSavedScansResult> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  let resolvedAuth: Extract<SupabaseAuthResolution, { ok: true }> | null = null;
+
+  return savedCloudScansRequestCache.getOrFetch({
+    forceRefresh,
+    resolveUser: async () => {
+      const auth = await ensureSupabaseSession();
+      if (!auth.ok) {
+        return {
+          ok: false,
+          result: {
+            ok: false,
+            reason: auth.reason,
+            message: auth.message,
+            errorDetails: auth.errorDetails,
+          },
+        };
+      }
+      resolvedAuth = auth;
+      return { ok: true, userId: auth.userId };
+    },
+    fetcher: async () => {
+      const auth = resolvedAuth;
+      if (!auth) {
+        return {
+          ok: false,
+          reason: "auth_failed",
+          message: "Supabase authentication session unavailable.",
+        };
+      }
 
   try {
     const { data, error, status } = await auth.client
@@ -1302,11 +1525,17 @@ export async function fetchSavedCloudScans(): Promise<FetchSavedScansResult> {
     const rows = Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
     const rawPaths: string[] = [];
     for (const r of rows) {
-      if (typeof r.storage_path === "string" && r.storage_path.trim()) {
-        rawPaths.push(r.storage_path.trim());
+      if (typeof r.storage_path === "string") {
+        const trimmed = r.storage_path.trim();
+        if (isSafeUserScopedStoragePath(trimmed, auth.userId)) {
+          rawPaths.push(trimmed);
+        }
       }
-      if (typeof r.annotated_storage_path === "string" && r.annotated_storage_path.trim()) {
-        rawPaths.push(r.annotated_storage_path.trim());
+      if (typeof r.annotated_storage_path === "string") {
+        const trimmed = r.annotated_storage_path.trim();
+        if (isSafeUserScopedStoragePath(trimmed, auth.userId)) {
+          rawPaths.push(trimmed);
+        }
       }
     }
 
@@ -1382,13 +1611,15 @@ export async function fetchSavedCloudScans(): Promise<FetchSavedScansResult> {
       })
       .filter((r): r is SavedCloudScanRecord => r !== null);
 
-    return {
+    const successResult: Extract<FetchSavedScansResult, { ok: true }> = {
       ok: true,
       records,
       userId: auth.userId,
       isAnonymous: auth.isAnonymous,
       signedUrlWarning,
     };
+
+    return successResult;
   } catch (err) {
     const rawMessage =
       err instanceof Error ? err.message : "Supabase is temporarily unavailable.";
@@ -1399,6 +1630,8 @@ export async function fetchSavedCloudScans(): Promise<FetchSavedScansResult> {
       errorDetails: { rawMessage },
     };
   }
+    },
+  });
 }
 
 export async function refreshCloudScanSignedUrl(
@@ -1407,7 +1640,7 @@ export async function refreshCloudScanSignedUrl(
   if (!storagePath) return null;
   const auth = await ensureSupabaseSession();
   if (!auth.ok) return null;
-  if (!storagePath.startsWith(`${auth.userId}/`)) return null;
+  if (!isSafeUserScopedStoragePath(storagePath, auth.userId)) return null;
 
   try {
     const { data, error } = await auth.client.storage
@@ -1431,7 +1664,7 @@ async function verifyAndRemoveStorageObject(
   errorDetails?: SupabaseErrorDetails;
 }> {
   if (!objectPath) return { deleted: true };
-  if (!objectPath.startsWith(`${auth.userId}/`)) {
+  if (!isSafeUserScopedStoragePath(objectPath, auth.userId)) {
     return {
       deleted: false,
       message: "Refused storage deletion outside your authenticated user folder.",
@@ -1595,6 +1828,8 @@ export async function deleteSavedCloudScan(
           "Storage files were removed, but no matching database record was deleted (check DELETE RLS policy or record ownership).",
       };
     }
+
+    invalidateSavedCloudScansCache();
 
     return {
       ok: true,

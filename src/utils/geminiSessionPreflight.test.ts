@@ -421,7 +421,7 @@ describe("Persistent Active Gemini Key Selection, Startup Preflight & Batch Lock
         GEMINI_API_KEY: KEY_1,
         GEMINI_API_KEY_2: KEY_2,
         GEMINI_API_KEY_3: KEY_3,
-        // Untagged keys all default to shared DEFAULT_PROJECT_ID (same project)
+        GEMINI_PROJECT_ID: "shared-cloud-proj",
       },
       clientFactory: (_k, slot) =>
         makeMockClient(async () => {
@@ -630,8 +630,8 @@ describe("Persistent Active Gemini Key Selection, Startup Preflight & Batch Lock
     assert.deepEqual(usedSlots, [1, 1, 1, 1, 1, 1, 1]);
   });
 
-  // Scenarios 13 & 14: Simultaneous 429s without 6 rotations, then new batch advances to independent project
-  it("Scenarios 13 & 14: simultaneous 429s stay pinned to slot 1 with ZERO mid-batch rotations, then Batch 2 cleanly uses independent project slot 2", async () => {
+  // Scenarios 13 & 14: Simultaneous 429s atomically converge onto slot 2 without double-skipping, then Batch 2 starts directly on slot 2
+  it("Scenarios 13 & 14: simultaneous 429s atomically converge onto independent project slot 2 without double-skipping, and Batch 2 starts directly on slot 2", async () => {
     const batch1Slots: number[] = [];
     const batch2Slots: number[] = [];
     let currentBatchLabel = "preflight";
@@ -642,6 +642,8 @@ describe("Persistent Active Gemini Key Selection, Startup Preflight & Batch Lock
         GEMINI_API_KEY_PROJECT_1: "proj-alpha",
         GEMINI_API_KEY_2: KEY_2,
         GEMINI_API_KEY_PROJECT_2: "proj-beta",
+        GEMINI_API_KEY_3: KEY_3,
+        GEMINI_API_KEY_PROJECT_3: "proj-gamma",
       },
       sleep: async () => {},
       clientFactory: (_k, slot) =>
@@ -649,7 +651,10 @@ describe("Persistent Active Gemini Key Selection, Startup Preflight & Batch Lock
           if (currentBatchLabel === "batch1") {
             batch1Slots.push(slot.slot);
             await new Promise((r) => setTimeout(r, 5));
-            throw makeDailyQuotaError("proj-alpha");
+            if (slot.slot === 1) {
+              throw makeDailyQuotaError("proj-alpha");
+            }
+            return mockOk(`batch1-slot-${slot.slot}`);
           }
           if (currentBatchLabel === "batch2") {
             batch2Slots.push(slot.slot);
@@ -663,13 +668,13 @@ describe("Persistent Active Gemini Key Selection, Startup Preflight & Batch Lock
     const pre = await manager.preflightAndSelectKey({ sessionId: sid });
     assert.equal(pre.slot, 1);
 
-    // Scenario 13: Batch 1 — 6 simultaneous requests all hit 429 on proj-alpha
+    // Scenario 13: Batch 1 — 6 simultaneous requests hit RPD on proj-alpha and converge cleanly onto proj-beta (slot 2)
     currentBatchLabel = "batch1";
     const batch1Id = "batch_quota_hit_001";
     const lock1 = manager.acquireBatchLock({ sessionId: sid, batchId: batch1Id });
     assert.equal(lock1.slot, 1);
 
-    const batch1Settled = await Promise.allSettled(
+    const batch1Outcomes = await Promise.all(
       Array.from({ length: 6 }, (_, idx) =>
         manager.executeWithModelFallback({
           feature: "scanner",
@@ -683,16 +688,17 @@ describe("Persistent Active Gemini Key Selection, Startup Preflight & Batch Lock
       )
     );
 
-    assert.equal(batch1Settled.every((s) => s.status === "rejected"), true);
+    assert.equal(batch1Outcomes.length, 6);
     assert.equal(
-      batch1Slots.every((s) => s === 1),
+      batch1Outcomes.every((o) => o.slot === 2 && o.model === INTERACTIVE_MODEL),
       true,
-      "ALL 6 simultaneous requests in Batch 1 must stay strictly pinned to slot 1 (zero mid-batch rotations)"
+      "ALL 6 simultaneous requests in Batch 1 must converge cleanly onto slot 2 while preserving INTERACTIVE_MODEL"
     );
-    assert.equal(batch1Slots.includes(2), false, "Slot 2 must NOT be touched during Batch 1");
+    assert.equal(batch1Slots.includes(3), false, "Must NOT double-skip past healthy slot 2 to slot 3");
+    assert.equal(manager.getBatchLock(batch1Id)?.slot, 2);
     assert.equal(manager.getBatchLock(batch1Id)?.quotaExhaustedRecorded, true);
 
-    // Scenario 14: Batch 2 — acquires a fresh batch lock and cleanly advances to independent proj-beta (slot 2)
+    // Scenario 14: Batch 2 — acquires a fresh batch lock directly on slot 2 with ZERO calls to exhausted slot 1
     currentBatchLabel = "batch2";
     const batch2Id = "batch_next_proj_002";
     const lock2 = manager.acquireBatchLock({ sessionId: sid, batchId: batch2Id });

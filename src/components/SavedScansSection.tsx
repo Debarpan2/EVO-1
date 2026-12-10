@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -29,6 +29,7 @@ import {
   cloudRecordToYoloSession,
   deleteSavedCloudScan,
   fetchSavedCloudScans,
+  invalidateSavedCloudScansCache,
   isSafeSignedUrl,
   refreshCloudScanSignedUrl,
   type SavedCloudScanRecord,
@@ -46,6 +47,7 @@ import type { ToastInput } from "./ToastBanner";
 interface SavedScansSectionProps {
   language: Language;
   isOnline?: boolean;
+  authUserId?: string | null;
   cloudSyncTick?: number;
   localSavedSessions: YoloScanSession[];
   onOpenSavedSession: (session: YoloScanSession) => void;
@@ -101,9 +103,10 @@ function formatFileSize(bytes: number | null | undefined): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-export function SavedScansSection({
+export const SavedScansSection = memo(function SavedScansSection({
   language,
   isOnline = true,
+  authUserId = null,
   cloudSyncTick = 0,
   localSavedSessions,
   onOpenSavedSession,
@@ -143,48 +146,106 @@ export function SavedScansSection({
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [feedbackModalRecord, setFeedbackModalRecord] = useState<SavedCloudScanRecord | null>(null);
 
-  const loadCloudRecords = useCallback(async () => {
-    setLoadingCloud(true);
-    setCloudError(null);
-    setSignedUrlWarning(null);
-    const result = await fetchSavedCloudScans();
-    if (result.ok) {
-      setCloudRecords(result.records);
-      setSignedUrlWarning(result.signedUrlWarning ?? null);
-      setAuthUserMeta({
-        userId: result.userId,
-        isAnonymous: result.isAnonymous,
-      });
-      setSelectedRecord((prev) =>
-        prev ? result.records.find((r) => r.id === prev.id) ?? null : null
-      );
-    } else {
-      setCloudError({
-        reason: result.reason,
-        message: result.message,
-        hint: result.errorDetails?.hint,
-      });
-    }
-    setLoadingCloud(false);
-  }, []);
+  const hasLoadedOnceRef = useRef(false);
+  const lastSyncTickRef = useRef(cloudSyncTick);
+  const loadedUserIdRef = useRef<string | null>(null);
+  const activeFetchIdRef = useRef(0);
+
+  const loadCloudRecords = useCallback(
+    async (options?: { forceRefresh?: boolean; silent?: boolean }) => {
+      const fetchId = ++activeFetchIdRef.current;
+      const forceRefresh = Boolean(options?.forceRefresh);
+      const silent = Boolean(options?.silent);
+      if (!silent) {
+        setLoadingCloud(true);
+      }
+      setCloudError(null);
+      setSignedUrlWarning(null);
+      const result = await fetchSavedCloudScans({ forceRefresh });
+      if (fetchId !== activeFetchIdRef.current) {
+        return;
+      }
+      if (result.ok) {
+        loadedUserIdRef.current = result.userId;
+        setCloudRecords(result.records);
+        setSignedUrlWarning(result.signedUrlWarning ?? null);
+        setAuthUserMeta({
+          userId: result.userId,
+          isAnonymous: result.isAnonymous,
+        });
+        setSelectedRecord((prev) =>
+          prev ? result.records.find((r) => r.id === prev.id) ?? null : null
+        );
+      } else {
+        setCloudError({
+          reason: result.reason,
+          message: result.message,
+          hint: result.errorDetails?.hint,
+        });
+      }
+      hasLoadedOnceRef.current = true;
+      setLoadingCloud(false);
+    },
+    []
+  );
 
   useEffect(() => {
-    void loadCloudRecords();
-  }, [loadCloudRecords, cloudSyncTick]);
+    const syncTickChanged = lastSyncTickRef.current !== cloudSyncTick;
+    lastSyncTickRef.current = cloudSyncTick;
+
+    const loadedUserId = loadedUserIdRef.current;
+    const switchedOrSignedOut =
+      hasLoadedOnceRef.current &&
+      loadedUserId !== null &&
+      authUserId !== loadedUserId;
+
+    if (switchedOrSignedOut) {
+      // Prevent any previous user's cloud records from lingering in kept-alive UI state
+      activeFetchIdRef.current += 1;
+      loadedUserIdRef.current = null;
+      invalidateSavedCloudScansCache();
+      setCloudRecords([]);
+      setSelectedRecord(null);
+      setFeedbackModalRecord(null);
+      setConfirmDeleteId(null);
+      setAuthUserMeta(null);
+      setCloudError(null);
+      setSignedUrlWarning(null);
+      if (authUserId) {
+        void loadCloudRecords({ forceRefresh: true });
+      } else {
+        setLoadingCloud(false);
+      }
+      return;
+    }
+
+    if (!hasLoadedOnceRef.current) {
+      void loadCloudRecords({ forceRefresh: false });
+      return;
+    }
+    if (syncTickChanged) {
+      void loadCloudRecords({ forceRefresh: true, silent: true });
+    }
+  }, [loadCloudRecords, cloudSyncTick, authUserId]);
+
+  // Zero-frame cross-session guard: never expose a prior user's records even for one render frame
+  const isMismatchedSession =
+    authUserMeta !== null && authUserId !== authUserMeta.userId;
+  const scopedCloudRecords = isMismatchedSession ? [] : cloudRecords;
 
   const batchCounts = useMemo(() => {
     const map = new Map<string, number>();
-    for (const rec of cloudRecords) {
+    for (const rec of scopedCloudRecords) {
       if (!rec.batchId) continue;
       map.set(rec.batchId, (map.get(rec.batchId) ?? 0) + 1);
     }
     return map;
-  }, [cloudRecords]);
+  }, [scopedCloudRecords]);
 
   const uniqueBatchOptions = useMemo(() => {
     const seen = new Set<string>();
     const list: Array<{ batchId: string; count: number; dateLabel: string }> = [];
-    for (const rec of cloudRecords) {
+    for (const rec of scopedCloudRecords) {
       if (!rec.batchId || seen.has(rec.batchId)) continue;
       seen.add(rec.batchId);
       const count = batchCounts.get(rec.batchId) ?? 1;
@@ -197,11 +258,11 @@ export function SavedScansSection({
       }
     }
     return list;
-  }, [batchCounts, cloudRecords, language]);
+  }, [batchCounts, scopedCloudRecords, language]);
 
   const filteredCloudRecords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return cloudRecords.filter((rec) => {
+    return scopedCloudRecords.filter((rec) => {
       if (batchFilter !== "All" && rec.batchId !== batchFilter) {
         return false;
       }
@@ -231,7 +292,7 @@ export function SavedScansSection({
         .toLowerCase();
       return q.split(/\s+/).every((term) => haystack.includes(term));
     });
-  }, [batchFilter, categoryFilter, cloudRecords, searchQuery]);
+  }, [batchFilter, categoryFilter, scopedCloudRecords, searchQuery]);
 
   const filteredLocalSessions = useMemo(
     () =>
@@ -446,7 +507,7 @@ export function SavedScansSection({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => void loadCloudRecords()}
+            onClick={() => void loadCloudRecords({ forceRefresh: true })}
             disabled={loadingCloud}
             data-testid="saved-scans-refresh-btn"
             className="eco-btn inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--eco-border)] bg-[var(--eco-surface)] px-3.5 py-1.5 text-xs font-semibold text-[var(--eco-ink)] hover:border-[var(--eco-emerald-text)] hover:text-[var(--eco-emerald-text)] disabled:cursor-not-allowed disabled:opacity-55"
@@ -651,7 +712,7 @@ export function SavedScansSection({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => void loadCloudRecords()}
+                    onClick={() => void loadCloudRecords({ forceRefresh: true })}
                     className="eco-btn inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--eco-border)] bg-[var(--eco-surface)] px-3.5 py-1.5 text-xs font-semibold text-[var(--eco-ink)] hover:border-[var(--eco-emerald-text)]"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1621,4 +1682,4 @@ export function SavedScansSection({
       />
     </section>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState, type FormEvent } from "react";
+import { Suspense, lazy, memo, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   ArrowUpRight,
   Check,
@@ -41,17 +41,19 @@ interface RecyclingCentersSectionProps {
   onSelectCategory: (cat: WasteCategory) => void;
   onNavigateImpact?: () => void;
   onNotify?: (notice: ToastInput) => void;
+  isActive?: boolean;
 }
 
 type DirectoryTab = "priority" | "all";
 
-export function RecyclingCentersSection({
+export const RecyclingCentersSection = memo(function RecyclingCentersSection({
   language,
   selectedCategory,
   detectedCategories,
   onSelectCategory,
   onNavigateImpact,
   onNotify,
+  isActive = true,
 }: RecyclingCentersSectionProps) {
   const t = TRANSLATIONS[language];
   const isBn = language === "bn";
@@ -501,6 +503,7 @@ export function RecyclingCentersSection({
                 coords={coords}
                 locationLabel={effectiveLocation}
                 heightClassName="h-[280px] sm:h-[340px] lg:h-[500px]"
+                isActive={isActive}
               />
             </Suspense>
           </div>
@@ -689,4 +692,4 @@ export function RecyclingCentersSection({
       </div>
     </section>
   );
-}
+});

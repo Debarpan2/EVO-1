@@ -3,6 +3,8 @@ import { ArrowUp, MessageSquare, Recycle, RotateCcw, WifiOff, X } from "lucide-r
 import { AnimatePresence, motion } from "motion/react";
 import type { ChatMessage, Language } from "../types/eco";
 import { ECO_EASE, ECO_SPRING } from "../utils/motionPresets";
+import { useGeminiSession } from "../context/GeminiSessionContext";
+import { GeminiKeySwitcher } from "./GeminiKeySwitcher";
 
 interface EcoGuideChatProps {
   language?: Language;
@@ -22,6 +24,7 @@ export function EcoGuideChat({
   isOnline = true,
 }: EcoGuideChatProps) {
   const isBn = language === "bn";
+  const geminiSession = useGeminiSession();
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
@@ -42,8 +45,11 @@ export function EcoGuideChat({
   useEffect(() => {
     if (open) {
       inputRef.current?.focus();
+      if (isOnline) {
+        void geminiSession.ensurePreflight();
+      }
     }
-  }, [open]);
+  }, [open, isOnline, geminiSession.ensurePreflight]);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -134,6 +140,7 @@ export function EcoGuideChat({
       let data: {
         success?: boolean;
         answer?: string;
+        activeSlot?: number | null;
         error?: string;
       } = {};
       try {
@@ -153,6 +160,10 @@ export function EcoGuideChat({
               ? "EvoGuide সাময়িকভাবে অনুপলব্ধ রয়েছে।"
               : "EvoGuide is temporarily unavailable.")
         );
+      }
+
+      if (typeof data.activeSlot === "number") {
+        geminiSession.reportActiveSlot(data.activeSlot);
       }
 
       setLastFailedPrompt(null);
@@ -227,9 +238,17 @@ export function EcoGuideChat({
                 </span>
                 <div>
                   <h3 className="text-sm font-semibold leading-tight">EvoGuide</h3>
-                  <p className="text-[11px] text-[#A6BEB0]">
-                    {isBn ? "বর্জ্য পৃথকীকরণ ও রিসাইক্লিং সহায়ক" : "Waste sorting & recycling assistant"}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-1 text-[11px] text-[#A6BEB0]">
+                    <span>
+                      {isBn ? "বর্জ্য পৃথকীকরণ ও রিসাইক্লিং সহায়ক" : "Waste sorting & recycling assistant"}
+                    </span>
+                    {(geminiSession.activeSlot !== null || geminiSession.availableSlots.length > 0) && (
+                      <>
+                        <span aria-hidden="true" className="opacity-60">·</span>
+                        <GeminiKeySwitcher variant="chat" />
+                      </>
+                    )}
+                  </div>
                 </div>
               </div>
 

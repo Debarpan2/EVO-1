@@ -1,5 +1,36 @@
 export const INTERACTIVE_MODEL = "gemini-3.1-flash-lite";
 export const REASONING_MODEL = "gemini-4-hydrogen";
+
+/** Exclusive Gemini model permitted for waste scanning and classification. */
+export const FLASH_LITE_SCAN_MODEL = INTERACTIVE_MODEL;
+/** Independent Gemini model reserved exclusively for optional advanced reasoning. */
+export const HYDROGEN_REASONING_MODEL = REASONING_MODEL;
+
+export const SCANNER_ALLOWED_MODELS = [FLASH_LITE_SCAN_MODEL] as const;
+export const REASONING_ALLOWED_MODELS = [HYDROGEN_REASONING_MODEL] as const;
+
+export function assertScannerModelAllowed(model: string): void {
+  if (model !== FLASH_LITE_SCAN_MODEL) {
+    const err = new Error(
+      `Model separation violation: scanning must strictly use ${FLASH_LITE_SCAN_MODEL}, received ${model}.`
+    ) as Error & { status?: number; code?: string };
+    err.status = 500;
+    err.code = "MODEL_SEPARATION_VIOLATION";
+    throw err;
+  }
+}
+
+export function assertReasoningModelAllowed(model: string): void {
+  if (model !== HYDROGEN_REASONING_MODEL) {
+    const err = new Error(
+      `Model separation violation: advanced reasoning must strictly use ${HYDROGEN_REASONING_MODEL}, received ${model}.`
+    ) as Error & { status?: number; code?: string };
+    err.status = 500;
+    err.code = "MODEL_SEPARATION_VIOLATION";
+    throw err;
+  }
+}
+
 export const VISION_SCAN_DEADLINE_MS = 25_000;
 
 export const DEFAULT_MODEL_TIMEOUTS_MS: Record<string, number> = {

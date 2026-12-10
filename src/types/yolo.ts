@@ -74,7 +74,10 @@ export type DetectionSource =
   | "gemini"
   | "fused";
 
-export type ObjectClassificationStatus = "confirmed" | "unclassified";
+export type ObjectClassificationStatus =
+  | "confirmed"
+  | "local_fallback"
+  | "unclassified";
 
 export interface YoloLocalizationProposal {
   proposalId: string;
@@ -82,9 +85,16 @@ export interface YoloLocalizationProposal {
   box2d: NormalizedBox;
   /** Original pixel bounding box [x1, y1, x2, y2] */
   pixelBox: YoloBoundingBox;
-  /** Region-localization confidence score (0..1); never assigns a final waste category */
+  /** Region-localization confidence score (0..1) */
   confidence: number;
   origin: "v2" | "dwsg" | "ensemble";
+  /**
+   * Optional local ONNX waste class prediction preserved strictly for resilient
+   * fallback when Gemini Flash-Lite is unavailable; ignored whenever Flash-Lite succeeds.
+   */
+  localCategory?: WasteCategory;
+  localLabel?: string;
+  localClassIndex?: number;
 }
 
 export interface YoloDetectedObject {
@@ -141,6 +151,16 @@ export type SessionGeminiStatus =
   | "partial"
   | "error";
 
+export interface AdvancedReasoningState {
+  status: "idle" | "loading" | "ready" | "unavailable";
+  modelUsed?: string;
+  summary?: string;
+  disposalReasoning?: string;
+  environmentalContext?: string;
+  contaminationTips?: string[];
+  unavailableMessage?: string;
+}
+
 export interface YoloScanSession {
   id: string;
   scannedAtIso: string;
@@ -169,6 +189,8 @@ export interface YoloScanSession {
   geminiStatus: SessionGeminiStatus;
   geminiError?: string;
   modelUsed?: string;
+  /** Independent optional Gemini Hydrogen advanced reasoning state (never required for scan completion) */
+  advancedReasoning?: AdvancedReasoningState;
   userCorrectionsCount?: number;
 }
 

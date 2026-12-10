@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   ArrowDownRight,
   ArrowRight,
@@ -43,6 +43,7 @@ interface HeroSectionProps {
   ecoScore: number;
   savedScansCount: number;
   detectedStreamCount: number;
+  onPrefetchSection?: (section: AppSectionId) => void;
 }
 
 interface HeroPreviewBox {
@@ -109,7 +110,7 @@ const HERO_MULTI_PREVIEW_BOXES: readonly HeroPreviewBox[] = [
   },
 ];
 
-export function HeroSection({
+export const HeroSection = memo(function HeroSection({
   language,
   onStartScan,
   onExploreMaterials,
@@ -123,6 +124,7 @@ export function HeroSection({
   ecoScore,
   savedScansCount,
   detectedStreamCount,
+  onPrefetchSection,
 }: HeroSectionProps) {
   const [imgError, setImgError] = useState(false);
   const [hoveredCategory, setHoveredCategory] = useState<WasteCategory | null>(null);
@@ -226,6 +228,8 @@ export function HeroSection({
                 <button
                   type="button"
                   onClick={onStartScan}
+                  onMouseEnter={() => onPrefetchSection?.("scanner")}
+                  onFocus={() => onPrefetchSection?.("scanner")}
                   data-testid="hero-start-scanning-btn"
                   className="eco-btn group inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg bg-[var(--eco-emerald)] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[var(--eco-emerald-hover)] hover:shadow-[0_10px_24px_-10px_rgba(4,120,87,0.55)]"
                 >
@@ -236,6 +240,8 @@ export function HeroSection({
                 <button
                   type="button"
                   onClick={onExploreMaterials}
+                  onMouseEnter={() => onPrefetchSection?.("materials")}
+                  onFocus={() => onPrefetchSection?.("materials")}
                   data-testid="hero-explore-materials-btn"
                   className="eco-btn group inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg border border-[var(--eco-border)] bg-[var(--eco-surface)] px-4 py-2.5 text-sm font-semibold text-[var(--eco-ink)] hover:border-[var(--eco-emerald-text)] hover:bg-[var(--eco-sage)] hover:text-[var(--eco-emerald-text)]"
                 >
@@ -501,6 +507,8 @@ export function HeroSection({
                 key={id}
                 type="button"
                 onClick={() => onNavigateSection(id)}
+                onMouseEnter={() => onPrefetchSection?.(id)}
+                onFocus={() => onPrefetchSection?.(id)}
                 data-testid={`overview-jump-${id}`}
                 className="eco-card-interactive group flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-[var(--eco-border)] bg-[var(--eco-surface)] px-4 py-3 text-left hover:border-[var(--eco-emerald-text)] hover:bg-[var(--eco-sage)]/50"
               >
@@ -601,4 +609,4 @@ export function HeroSection({
       </div>
     </section>
   );
-}
+});

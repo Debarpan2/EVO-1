@@ -567,10 +567,14 @@ export function combineYoloAndSegmentationObjects(
 
 export interface RawYoloLocalizationCandidate {
   origin: YoloModelOrigin;
-  /** Region-localization score (max channel activation across output0 class logits; never a final category) */
+  /** Region-localization score (max channel activation across output0 class logits) */
   confidence: number;
   /** Normalized bounding box [ymin, xmin, ymax, xmax] in 0..1000 space */
   box2d: NormalizedBox;
+  /** Deterministic local waste category from the ONNX model, used ONLY if Flash-Lite is unavailable */
+  localCategory?: WasteCategory;
+  localLabel?: string;
+  localClassIndex?: number;
 }
 
 export interface DecodeYoloLocalizationOptions {
@@ -655,11 +659,13 @@ export function decodeYoloLocalizationCandidates(
 
   for (let a = 0; a < numAnchors; a++) {
     let bestScore = -Infinity;
+    let bestClass = -1;
     for (let cls = 0; cls < numClasses; cls++) {
       const rawScore = read(4 + cls, a);
       const score = needsSigmoid ? sigmoid(rawScore) : rawScore;
       if (score > bestScore) {
         bestScore = score;
+        bestClass = cls;
       }
     }
 
@@ -695,10 +701,22 @@ export function decodeYoloLocalizationCandidates(
       continue;
     }
 
+    const classTable =
+      origin === "v2" ? WASTE_YOLO_V2_CLASS_ENTRIES : DWSG_YOLO_CLASS_ENTRIES;
+    const mappedEntry =
+      bestClass >= 0 && bestClass < classTable.length ? classTable[bestClass] : undefined;
+
     candidates.push({
       origin,
       confidence: Math.max(0.01, Math.min(0.99, Number(bestScore.toFixed(4)))),
       box2d: [ymin, xmin, ymax, xmax],
+      ...(mappedEntry
+        ? {
+            localCategory: mappedEntry.category,
+            localLabel: mappedEntry.label,
+            localClassIndex: bestClass,
+          }
+        : {}),
     });
   }
 
@@ -758,6 +776,13 @@ export function buildYoloLocalizationProposals(
       pixelBox: [x1, y1, x2, y2],
       confidence: cand.confidence,
       origin: cand.origin,
+      ...(cand.localCategory
+        ? {
+            localCategory: cand.localCategory,
+            localLabel: cand.localLabel,
+            localClassIndex: cand.localClassIndex,
+          }
+        : {}),
     };
   });
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentType } from "react";
+import { memo, useEffect, useState, type ComponentType } from "react";
 import {
   AlignJustify,
   Compass,
@@ -72,6 +72,7 @@ interface SidebarProps {
   onOpenIntelligence?: () => void;
   onOpenAccount?: () => void;
   accountLabel?: string | null;
+  onPrefetchSection?: (section: AppSectionId | "intelligence") => void;
 }
 
 const SECTION_ICONS: Record<
@@ -88,7 +89,7 @@ const SECTION_ICONS: Record<
   mission: Compass,
 };
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   activeSection,
   activeSubLabel,
   onSelectSection,
@@ -121,6 +122,7 @@ export function Sidebar({
   onOpenIntelligence,
   onOpenAccount,
   accountLabel,
+  onPrefetchSection,
 }: SidebarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const t = TRANSLATIONS[language];
@@ -279,6 +281,8 @@ export function Sidebar({
                 ease: ECO_EASE,
               }}
               onClick={() => handleSelect(item.id)}
+              onMouseEnter={() => onPrefetchSection?.(item.id)}
+              onFocus={() => onPrefetchSection?.(item.id)}
               data-testid={`sidebar-nav-${item.id}`}
               aria-current={isActive ? "page" : undefined}
               aria-label={label}
@@ -492,6 +496,8 @@ export function Sidebar({
             <button
               type="button"
               onClick={onScanClick}
+              onMouseEnter={() => onPrefetchSection?.("scanner")}
+              onFocus={() => onPrefetchSection?.("scanner")}
               data-testid="sidebar-quick-scan-btn"
               aria-label={t.navCta}
               className={`eco-btn group relative flex w-full cursor-pointer items-center justify-center rounded-lg bg-[var(--eco-emerald)] text-xs font-semibold text-white hover:bg-[var(--eco-emerald-hover)] ${
@@ -549,6 +555,8 @@ export function Sidebar({
                   <button
                     type="button"
                     onClick={onOpenIntelligence}
+                    onMouseEnter={() => onPrefetchSection?.("intelligence")}
+                    onFocus={() => onPrefetchSection?.("intelligence")}
                     data-testid="sidebar-nav-intelligence"
                     aria-current={intelligenceActive ? "page" : undefined}
                     className={`group relative flex w-full cursor-pointer items-center rounded-lg transition-colors duration-150 ${
@@ -958,6 +966,8 @@ export function Sidebar({
                                 ease: [0.16, 1, 0.3, 1],
                               }}
                               onClick={() => handleSelect(item.id)}
+                              onMouseEnter={() => onPrefetchSection?.(item.id)}
+                              onFocus={() => onPrefetchSection?.(item.id)}
                               data-testid={`mobile-nav-${item.id}`}
                               aria-current={isActive ? "page" : undefined}
                               className={`group flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-3 rounded-lg px-3 text-left text-sm transition-all active:scale-[0.98] ${
@@ -1077,4 +1087,4 @@ export function Sidebar({
       </AnimatePresence>
     </>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { ArrowUp } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { TRANSLATIONS } from "../data/wasteDatabase";
@@ -12,14 +12,16 @@ interface FooterAndBackToTopProps {
   onSelectSection: (section: AppSectionId) => void;
   onLanguageChange: (lang: Language) => void;
   sidebarCollapsed?: boolean;
+  onPrefetchSection?: (section: AppSectionId) => void;
 }
 
-export function FooterAndBackToTop({
+export const FooterAndBackToTop = memo(function FooterAndBackToTop({
   language,
   activeSection,
   onSelectSection,
   onLanguageChange,
   sidebarCollapsed = false,
+  onPrefetchSection,
 }: FooterAndBackToTopProps) {
   const [showTop, setShowTop] = useState(false);
   const t = TRANSLATIONS[language];
@@ -29,6 +31,10 @@ export function FooterAndBackToTop({
     window.addEventListener("scroll", onScroll, { passive: true });
     onScroll();
     return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  useEffect(() => {
+    setShowTop(false);
   }, [activeSection]);
 
   const footerItems: Array<{ id: AppSectionId; label: string }> = [
@@ -63,6 +69,8 @@ export function FooterAndBackToTop({
                 key={item.id}
                 type="button"
                 onClick={() => onSelectSection(item.id)}
+                onMouseEnter={() => onPrefetchSection?.(item.id)}
+                onFocus={() => onPrefetchSection?.(item.id)}
                 className={`inline-flex min-h-[36px] cursor-pointer items-center whitespace-nowrap px-1 transition-colors sm:min-h-0 sm:px-0 ${
                   activeSection === item.id
                     ? "font-semibold text-[var(--eco-emerald-text)]"
@@ -107,4 +115,4 @@ export function FooterAndBackToTop({
       </AnimatePresence>
     </>
   );
-}
+});

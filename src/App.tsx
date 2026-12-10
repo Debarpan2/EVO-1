@@ -1,10 +1,11 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { WifiOff } from "lucide-react";
-import { AnimatePresence, MotionConfig, motion } from "motion/react";
+import { MotionConfig } from "motion/react";
 import type { BreadcrumbSegment } from "./components/BreadcrumbBar";
 import type { DashboardTab } from "./components/DashboardSection";
 import { FooterAndBackToTop } from "./components/FooterAndBackToTop";
 import { HeroSection } from "./components/HeroSection";
+import { KeepAliveView } from "./components/KeepAliveView";
 import type { MissionTab } from "./components/MissionAndFaqSection";
 import {
   CentresSkeleton,
@@ -93,8 +94,13 @@ import {
   saveEcoData,
   type StorageLoadStatus,
 } from "./utils/ecoLogic";
-import { ECO_EASE } from "./utils/motionPresets";
 import { getDetectedCategoriesFromSession } from "./utils/recyclingMaps";
+import {
+  markSectionVisited,
+  prefetchAllNavigationChunks,
+  prefetchSectionChunk,
+  scheduleIdleSectionPrefetch,
+} from "./utils/sectionPrefetch";
 import {
   buildWorkspaceBreadcrumbs,
   getDefaultSectionForGroup,
@@ -237,7 +243,17 @@ export default function App() {
     const supabaseMod = await import("./lib/supabase");
     const identity = await supabaseMod.getCurrentSupabaseIdentity();
     setSupabaseConfigured(identity.configured);
-    setSupabaseUser(identity.user);
+    setSupabaseUser((prevUser) => {
+      if (
+        (prevUser?.userId ?? null) !== (identity.user?.userId ?? null) ||
+        identity.user === null
+      ) {
+        void import("./services/supabaseScans").then((m) =>
+          m.invalidateSavedCloudScansCache()
+        );
+      }
+      return identity.user;
+    });
     if (identity.configured && identity.user) {
       if (forceAdminCheck || lastCheckedAdminUserIdRef.current !== identity.user.userId) {
         lastCheckedAdminUserIdRef.current = identity.user.userId;
@@ -266,7 +282,17 @@ export default function App() {
 
       unsubscribe = supabaseMod.subscribeSupabaseAuthState((nextUser) => {
         if (!active) return;
-        setSupabaseUser(nextUser);
+        setSupabaseUser((prevUser) => {
+          if (
+            !nextUser ||
+            (prevUser && prevUser.userId !== nextUser.userId)
+          ) {
+            void import("./services/supabaseScans").then((m) =>
+              m.invalidateSavedCloudScansCache()
+            );
+          }
+          return nextUser;
+        });
         if (!nextUser) {
           lastCheckedAdminUserIdRef.current = null;
           setIsEvoAdmin(false);
@@ -382,17 +408,42 @@ export default function App() {
     action: PresentationScannerAction;
   } | null>(null);
 
-  // Track lazy-mount flags so heavy chunks (ONNX, Leaflet, modals) never download on Home startup
-  const [hasVisitedScanner, setHasVisitedScanner] = useState<boolean>(
-    () => activeSection === "scanner"
+  // Track visited tabs so each heavy view mounts lazily on first visit and stays alive when switching back
+  const [visitedSections, setVisitedSections] = useState<ReadonlySet<AppSectionId>>(
+    () => new Set<AppSectionId>([activeSection])
+  );
+  const [hasVisitedIntelligence, setHasVisitedIntelligence] = useState<boolean>(
+    () => intelligenceOpen
   );
   const [hasOpenedSearch, setHasOpenedSearch] = useState<boolean>(false);
   const [hasOpenedWelcome, setHasOpenedWelcome] = useState<boolean>(() => welcomeOpen);
   const [hasOpenedTour, setHasOpenedTour] = useState<boolean>(false);
 
+  const setHasVisitedScanner = useCallback((visited: boolean) => {
+    if (!visited) return;
+    setVisitedSections((prev) => markSectionVisited(prev, "scanner"));
+  }, []);
+
   useEffect(() => {
-    if (activeSection === "scanner") setHasVisitedScanner(true);
+    setVisitedSections((prev) => markSectionVisited(prev, activeSection));
+    if (activeSection !== "scanner") {
+      scannerDeactivateRef.current?.();
+    }
   }, [activeSection]);
+
+  useEffect(() => {
+    if (intelligenceOpen) {
+      setHasVisitedIntelligence(true);
+      scannerDeactivateRef.current?.();
+    }
+  }, [intelligenceOpen]);
+
+  // Gently prefetch lazy JS section chunks during idle time after initial paint
+  // (keeps startup lightweight and never downloads ONNX WASM until Scanner opens)
+  useEffect(() => {
+    return scheduleIdleSectionPrefetch(activeSection);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (searchOpen) setHasOpenedSearch(true);
@@ -439,6 +490,7 @@ export default function App() {
   const wasOfflineRef = useRef<boolean>(false);
 
   const scannerFileInputRef = useRef<HTMLInputElement | null>(null);
+  const scannerDeactivateRef = useRef<(() => void) | null>(null);
   const toastCounterRef = useRef<number>(0);
   const toastTimersRef = useRef<
     Map<number, { timerId: number | null; remaining: number; startedAt: number }>
@@ -446,20 +498,25 @@ export default function App() {
 
   const t = TRANSLATIONS[language];
 
+  const recentVisitsDirtyRef = useRef(false);
+
   const pushRecentVisit = useCallback(
     (entry: Omit<RecentVisitItem, "visitedAtIso">) => {
-      setRecentVisits((prev) => {
-        const next = recordRecentVisit(prev, entry);
-        if (typeof window !== "undefined") {
-          saveRecentVisits(window.localStorage, next);
-        }
-        return next;
-      });
+      recentVisitsDirtyRef.current = true;
+      setRecentVisits((prev) => recordRecentVisit(prev, entry));
     },
     []
   );
 
+  // Persist recent visits asynchronously after paint so tab clicks never block on localStorage I/O
+  useEffect(() => {
+    if (!recentVisitsDirtyRef.current || typeof window === "undefined") return;
+    recentVisitsDirtyRef.current = false;
+    saveRecentVisits(window.localStorage, recentVisits);
+  }, [recentVisits]);
+
   const handleClearRecentVisits = useCallback(() => {
+    recentVisitsDirtyRef.current = false;
     if (typeof window !== "undefined") {
       clearRecentVisits(window.localStorage);
     }
@@ -663,19 +720,34 @@ export default function App() {
     };
   }, [language, notify]);
 
+  const themeTransitionTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
     applyThemeToDocument(document, theme);
     saveThemePreference(window.localStorage, theme);
   }, [theme]);
 
   useEffect(() => {
-    const rafId = window.requestAnimationFrame(() => {
-      document.documentElement.classList.add("theme-ready");
-    });
-    return () => window.cancelAnimationFrame(rafId);
+    return () => {
+      if (themeTransitionTimerRef.current !== null) {
+        window.clearTimeout(themeTransitionTimerRef.current);
+      }
+    };
   }, []);
 
+  // Apply global theme color transition strictly during an explicit theme toggle,
+  // avoiding continuous style-recalculation overhead across thousands of nodes on every tab switch.
   const handleToggleTheme = useCallback(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.classList.add("theme-transitioning");
+      if (themeTransitionTimerRef.current !== null) {
+        window.clearTimeout(themeTransitionTimerRef.current);
+      }
+      themeTransitionTimerRef.current = window.setTimeout(() => {
+        document.documentElement.classList.remove("theme-transitioning");
+        themeTransitionTimerRef.current = null;
+      }, 240);
+    }
     setTheme((prev) => toggleThemeValue(prev));
   }, []);
 
@@ -978,12 +1050,7 @@ export default function App() {
   }, []);
 
   const warmTourChunks = useCallback(() => {
-    void import("./components/ScannerSection");
-    void import("./components/MaterialsSection");
-    void import("./components/DashboardSection");
-    void import("./components/RecyclingCentersSection");
-    void import("./components/LeafletMapPreview");
-    void import("./components/MissionAndFaqSection");
+    prefetchAllNavigationChunks();
   }, []);
 
   const handleStartQuickTour = useCallback(() => {
@@ -1372,6 +1439,52 @@ export default function App() {
     return null;
   }, [activeSection, centerCategory, scannerContext.scanLabel, selectedMaterial]);
 
+  // Stabilize callbacks & derived values so React.memo wrappers (Sidebar, TopBar, Footer) and active views avoid unnecessary re-renders
+  const handleNavigateHome = useCallback(
+    () => navigateToSection("home"),
+    [navigateToSection]
+  );
+  const handleNavigateDashboard = useCallback(
+    () => navigateToSection("dashboard"),
+    [navigateToSection]
+  );
+  const handleNavigateCentres = useCallback(
+    () => navigateToSection("centres"),
+    [navigateToSection]
+  );
+  const handleQuickScanAction = useCallback(
+    () => handleRunQuickAction("new-scan"),
+    [handleRunQuickAction]
+  );
+  const handleOpenSearchModal = useCallback(() => setSearchOpen(true), []);
+  const handleCloseSearchModal = useCallback(() => setSearchOpen(false), []);
+  const handleOpenAccountModal = useCallback(() => setAccountModalOpen(true), []);
+  const handleCloseAccountModal = useCallback(() => setAccountModalOpen(false), []);
+  const handleSelectMaterialAndNavigate = useCallback(
+    (cat: WasteCategory) => handleSelectMaterial(cat, true),
+    [handleSelectMaterial]
+  );
+  const handleSelectMaterialOnly = useCallback(
+    (cat: WasteCategory) => handleSelectMaterial(cat, false),
+    [handleSelectMaterial]
+  );
+  const handleCloudScanSaved = useCallback(
+    () => setCloudSyncTick((prev) => prev + 1),
+    []
+  );
+
+  const distinctCategoriesCount = useMemo(
+    () => new Set(ecoData.history.map((item) => item.category)).size,
+    [ecoData.history]
+  );
+
+  const accountLabel = useMemo(() => {
+    if (!supabaseUser) return "Account Sign In";
+    return supabaseUser.isAnonymous
+      ? "Guest Session"
+      : supabaseUser.email || "Signed In";
+  }, [supabaseUser]);
+
   return (
     <GeminiSessionProvider>
     <MotionConfig reducedMotion="user">
@@ -1384,6 +1497,7 @@ export default function App() {
           activeSection={activeSection}
           activeSubLabel={mobileSubLabel}
           onSelectSection={navigateToSection}
+          onPrefetchSection={prefetchSectionChunk}
           language={language}
           onLanguageChange={setLanguage}
           theme={theme}
@@ -1392,8 +1506,8 @@ export default function App() {
           onToggleCollapsed={handleToggleSidebarCollapsed}
           compact={sidebarCompact}
           onToggleCompact={handleToggleSidebarCompact}
-          onScanClick={() => handleRunQuickAction("new-scan")}
-          onOpenSearch={() => setSearchOpen(true)}
+          onScanClick={handleQuickScanAction}
+          onOpenSearch={handleOpenSearchModal}
           onRunQuickAction={handleRunQuickAction}
           onOpenWelcome={handleOpenWelcome}
           onStartTour={handleStartQuickTour}
@@ -1411,14 +1525,8 @@ export default function App() {
           isEvoAdmin={isEvoAdmin}
           intelligenceActive={intelligenceOpen}
           onOpenIntelligence={openIntelligencePortal}
-          onOpenAccount={() => setAccountModalOpen(true)}
-          accountLabel={
-            supabaseUser
-              ? supabaseUser.isAnonymous
-                ? "Guest Session"
-                : supabaseUser.email || "Signed In"
-              : "Account Sign In"
-          }
+          onOpenAccount={handleOpenAccountModal}
+          accountLabel={accountLabel}
         />
 
         <div className="flex min-h-screen min-w-0 flex-1 flex-col">
@@ -1427,8 +1535,9 @@ export default function App() {
             activeSection={activeSection}
             breadcrumbSegments={breadcrumbSegments}
             onSelectSection={navigateToSection}
+            onPrefetchSection={prefetchSectionChunk}
             onSelectGroup={handleSelectGroup}
-            onOpenSearch={() => setSearchOpen(true)}
+            onOpenSearch={handleOpenSearchModal}
             onRunQuickAction={handleRunQuickAction}
             onOpenWelcome={handleOpenWelcome}
             onStartTour={handleStartQuickTour}
@@ -1458,192 +1567,210 @@ export default function App() {
           )}
 
           <main className="flex-1 pb-12">
-            {/* Keep ScannerSection mounted once visited so ONNX model, active photo, bounding boxes & CV layers persist seamlessly across view switches without downloading ONNX on Home startup */}
-            {hasVisitedScanner && (
-              <div
-                className={!intelligenceOpen && activeSection === "scanner" ? "block" : "hidden"}
-                aria-hidden={intelligenceOpen || activeSection !== "scanner"}
+            {/* Visited-Tab Keep-Alive Architecture: each section mounts lazily on first visit,
+                preserves DOM/state across revisits (ONNX, batch queue, Leaflet map, search filters, charts),
+                and freezes React reconciliation while hidden via KeepAliveView. */}
+            {visitedSections.has("home") && (
+              <KeepAliveView
+                sectionId="home"
+                active={!intelligenceOpen && activeSection === "home"}
               >
-                <motion.div
-                  initial={false}
-                  animate={
-                    !intelligenceOpen && activeSection === "scanner"
-                      ? { opacity: 1, y: 0 }
-                      : { opacity: 0, y: 6 }
-                  }
-                  transition={{ duration: 0.18, ease: ECO_EASE }}
-                >
-                  <Suspense fallback={<ScannerSkeleton language={language} />}>
-                    <ScannerSection
-                      language={language}
-                      isOnline={isOnline}
-                      savedSessions={savedSessions}
-                      restoredSessionRequest={restoredSessionRequest}
-                      openHistoryTrayRequest={scannerHistoryRequest}
-                      newScanRequest={scannerNewRequest}
-                      presentationActionRequest={presentationActionRequest}
-                      onPresentationSnapshotChange={setScannerPresentationSnapshot}
-                      scannerIntroDismissed={onboardingState.scannerIntroDismissed}
-                      onDismissScannerIntro={handleDismissScannerIntro}
-                      onRestoreScannerIntro={handleRestoreScannerIntro}
-                      onActiveScanContextChange={setScannerContext}
-                      onNavigateHome={() => navigateToSection("home")}
-                      onSaveScanSession={handleSaveScanSession}
-                      onDeleteScanSession={handleDeleteScanSession}
-                      onLogDetectedObjects={handleLogDetectedObjects}
-                      onDetectedCategoriesChange={setActiveDetectedCategories}
-                      onFindCentersForCategory={handleFindCentersForCategory}
-                      onOpenDisposalGuide={(cat) => handleSelectMaterial(cat, true)}
-                      onAskEcoGuideAboutObject={handleAskEcoGuideAboutObject}
-                      onRecordEWasteDetections={handleRecordEWasteDetections}
-                      onCloudScanSaved={() => setCloudSyncTick((prev) => prev + 1)}
-                      onNotify={notify}
-                      fileInputRef={scannerFileInputRef}
-                    />
-                  </Suspense>
-                </motion.div>
-              </div>
-            )}
-
-            {/* Admin-Gated EVO Intelligence Portal */}
-            {intelligenceOpen && (
-              <Suspense fallback={<DashboardSkeleton language={language} />}>
-                <EvoIntelligenceSection
-                  onAdminStateChange={setIsEvoAdmin}
-                  onNotify={notify}
+                <HeroSection
+                  language={language}
+                  onStartScan={handleStartScan}
+                  onExploreMaterials={handleExploreMaterials}
+                  onSelectMaterial={handleSelectMaterialAndNavigate}
+                  onNavigateSection={navigateToSection}
+                  onPrefetchSection={prefetchSectionChunk}
+                  onRunQuickAction={handleRunQuickAction}
+                  recentVisits={recentVisits}
+                  onSelectRecentVisit={handleSelectRecentVisit}
+                  onClearRecentVisits={handleClearRecentVisits}
+                  totalScans={ecoData.history.length}
+                  ecoScore={ecoData.score}
+                  savedScansCount={savedSessions.length}
+                  detectedStreamCount={activeDetectedCategories.length}
                 />
-              </Suspense>
+              </KeepAliveView>
             )}
 
-            {/* Independent Dedicated Views for All Other Sections */}
-            {!intelligenceOpen && activeSection !== "scanner" && (
-              <AnimatePresence mode="wait">
-                <motion.div
-                  key={activeSection}
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
-                  transition={{ duration: 0.18, ease: ECO_EASE }}
+            {visitedSections.has("scanner") && (
+              <KeepAliveView
+                sectionId="scanner"
+                active={!intelligenceOpen && activeSection === "scanner"}
+              >
+                <Suspense fallback={<ScannerSkeleton language={language} />}>
+                  <ScannerSection
+                    language={language}
+                    isOnline={isOnline}
+                    savedSessions={savedSessions}
+                    restoredSessionRequest={restoredSessionRequest}
+                    openHistoryTrayRequest={scannerHistoryRequest}
+                    newScanRequest={scannerNewRequest}
+                    presentationActionRequest={presentationActionRequest}
+                    onPresentationSnapshotChange={setScannerPresentationSnapshot}
+                    scannerIntroDismissed={onboardingState.scannerIntroDismissed}
+                    onDismissScannerIntro={handleDismissScannerIntro}
+                    onRestoreScannerIntro={handleRestoreScannerIntro}
+                    onActiveScanContextChange={setScannerContext}
+                    onNavigateHome={handleNavigateHome}
+                    onSaveScanSession={handleSaveScanSession}
+                    onDeleteScanSession={handleDeleteScanSession}
+                    onLogDetectedObjects={handleLogDetectedObjects}
+                    onDetectedCategoriesChange={setActiveDetectedCategories}
+                    onFindCentersForCategory={handleFindCentersForCategory}
+                    onOpenDisposalGuide={handleSelectMaterialAndNavigate}
+                    onAskEcoGuideAboutObject={handleAskEcoGuideAboutObject}
+                    onRecordEWasteDetections={handleRecordEWasteDetections}
+                    onCloudScanSaved={handleCloudScanSaved}
+                    onNotify={notify}
+                    fileInputRef={scannerFileInputRef}
+                    deactivateHandlerRef={scannerDeactivateRef}
+                  />
+                </Suspense>
+              </KeepAliveView>
+            )}
+
+            {visitedSections.has("materials") && (
+              <KeepAliveView
+                sectionId="materials"
+                active={!intelligenceOpen && activeSection === "materials"}
+              >
+                <Suspense fallback={<MaterialsSkeleton language={language} />}>
+                  <MaterialsSection
+                    language={language}
+                    selectedCategory={selectedMaterial}
+                    onSelectCategory={handleSelectMaterialOnly}
+                    onFindCenters={handleFindCentersForCategory}
+                    onNavigateHome={handleNavigateHome}
+                  />
+                </Suspense>
+              </KeepAliveView>
+            )}
+
+            {visitedSections.has("saved-scans") && (
+              <KeepAliveView
+                sectionId="saved-scans"
+                active={!intelligenceOpen && activeSection === "saved-scans"}
+              >
+                <Suspense
+                  fallback={
+                    <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
+                      <SavedScansSkeleton language={language} />
+                    </div>
+                  }
                 >
-                  {activeSection === "home" && (
-                    <HeroSection
-                      language={language}
-                      onStartScan={handleStartScan}
-                      onExploreMaterials={handleExploreMaterials}
-                      onSelectMaterial={(cat) => handleSelectMaterial(cat, true)}
-                      onNavigateSection={navigateToSection}
-                      onRunQuickAction={handleRunQuickAction}
-                      recentVisits={recentVisits}
-                      onSelectRecentVisit={handleSelectRecentVisit}
-                      onClearRecentVisits={handleClearRecentVisits}
-                      totalScans={ecoData.history.length}
-                      ecoScore={ecoData.score}
-                      savedScansCount={savedSessions.length}
-                      detectedStreamCount={activeDetectedCategories.length}
-                    />
-                  )}
+                  <SavedScansSection
+                    language={language}
+                    isOnline={isOnline}
+                    authUserId={supabaseUser?.userId ?? null}
+                    cloudSyncTick={cloudSyncTick}
+                    localSavedSessions={savedSessions}
+                    onOpenSavedSession={handleOpenSavedSession}
+                    onDeleteLocalSession={handleDeleteScanSession}
+                    onStartScan={handleStartScan}
+                    onNotify={notify}
+                  />
+                </Suspense>
+              </KeepAliveView>
+            )}
 
-                  {activeSection === "materials" && (
-                    <Suspense fallback={<MaterialsSkeleton language={language} />}>
-                      <MaterialsSection
-                        language={language}
-                        selectedCategory={selectedMaterial}
-                        onSelectCategory={(cat) => handleSelectMaterial(cat, false)}
-                        onFindCenters={handleFindCentersForCategory}
-                        onNavigateHome={() => navigateToSection("home")}
-                      />
-                    </Suspense>
-                  )}
+            {visitedSections.has("ewaste") && (
+              <KeepAliveView
+                sectionId="ewaste"
+                active={!intelligenceOpen && activeSection === "ewaste"}
+              >
+                <Suspense fallback={<DashboardSkeleton language={language} />}>
+                  <EWasteSection
+                    language={language}
+                    records={ewasteRecords}
+                    savedSessions={savedSessions}
+                    onUpdateStatus={handleUpdateEWasteStatus}
+                    onDeleteRecord={handleDeleteEWasteRecord}
+                    onClearAllRecords={handleClearEWasteRecords}
+                    onStartScan={handleStartScan}
+                    onOpenSavedSession={handleOpenSavedSession}
+                    onNotify={notify}
+                  />
+                </Suspense>
+              </KeepAliveView>
+            )}
 
-                  {activeSection === "saved-scans" && (
-                    <Suspense
-                      fallback={
-                        <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
-                          <SavedScansSkeleton language={language} />
-                        </div>
-                      }
-                    >
-                      <SavedScansSection
-                        language={language}
-                        isOnline={isOnline}
-                        cloudSyncTick={cloudSyncTick}
-                        localSavedSessions={savedSessions}
-                        onOpenSavedSession={handleOpenSavedSession}
-                        onDeleteLocalSession={handleDeleteScanSession}
-                        onStartScan={handleStartScan}
-                        onNotify={notify}
-                      />
-                    </Suspense>
-                  )}
+            {visitedSections.has("dashboard") && (
+              <KeepAliveView
+                sectionId="dashboard"
+                active={!intelligenceOpen && activeSection === "dashboard"}
+              >
+                <Suspense fallback={<DashboardSkeleton language={language} />}>
+                  <DashboardSection
+                    language={language}
+                    ecoData={ecoData}
+                    savedSessions={savedSessions}
+                    storageError={dashboardStorageError}
+                    onRetryStorage={handleRetryDashboardStorage}
+                    onResetCorruptedStorage={handleResetCorruptedStorage}
+                    externalTabRequest={dashboardTabRequest}
+                    onActiveContextChange={setDashboardContext}
+                    onOpenSavedSession={handleOpenSavedSession}
+                    onDeleteSavedSession={handleDeleteScanSession}
+                    onClearHistory={handleClearHistory}
+                    onStartScan={handleStartScan}
+                    onNavigateHome={handleNavigateHome}
+                  />
+                </Suspense>
+              </KeepAliveView>
+            )}
 
-                  {activeSection === "ewaste" && (
-                    <Suspense fallback={<DashboardSkeleton language={language} />}>
-                      <EWasteSection
-                        language={language}
-                        records={ewasteRecords}
-                        savedSessions={savedSessions}
-                        onUpdateStatus={handleUpdateEWasteStatus}
-                        onDeleteRecord={handleDeleteEWasteRecord}
-                        onClearAllRecords={handleClearEWasteRecords}
-                        onStartScan={handleStartScan}
-                        onOpenSavedSession={handleOpenSavedSession}
-                        onNotify={notify}
-                      />
-                    </Suspense>
-                  )}
+            {visitedSections.has("centres") && (
+              <KeepAliveView
+                sectionId="centres"
+                active={!intelligenceOpen && activeSection === "centres"}
+              >
+                <Suspense fallback={<CentresSkeleton language={language} />}>
+                  <RecyclingCentersSection
+                    language={language}
+                    selectedCategory={centerCategory}
+                    detectedCategories={activeDetectedCategories}
+                    onSelectCategory={setCenterCategory}
+                    onNavigateImpact={handleNavigateDashboard}
+                    onNotify={notify}
+                    isActive={!intelligenceOpen && activeSection === "centres"}
+                  />
+                </Suspense>
+              </KeepAliveView>
+            )}
 
-                  {activeSection === "dashboard" && (
-                    <Suspense fallback={<DashboardSkeleton language={language} />}>
-                      <DashboardSection
-                        language={language}
-                        ecoData={ecoData}
-                        savedSessions={savedSessions}
-                        storageError={dashboardStorageError}
-                        onRetryStorage={handleRetryDashboardStorage}
-                        onResetCorruptedStorage={handleResetCorruptedStorage}
-                        externalTabRequest={dashboardTabRequest}
-                        onActiveContextChange={setDashboardContext}
-                        onOpenSavedSession={handleOpenSavedSession}
-                        onDeleteSavedSession={handleDeleteScanSession}
-                        onClearHistory={handleClearHistory}
-                        onStartScan={handleStartScan}
-                        onNavigateHome={() => navigateToSection("home")}
-                      />
-                    </Suspense>
-                  )}
+            {visitedSections.has("mission") && (
+              <KeepAliveView
+                sectionId="mission"
+                active={!intelligenceOpen && activeSection === "mission"}
+              >
+                <Suspense fallback={<MissionSkeleton language={language} />}>
+                  <MissionAndFaqSection
+                    language={language}
+                    totalScans={ecoData.history.length}
+                    distinctCategoriesCount={distinctCategoriesCount}
+                    ecoScore={ecoData.score}
+                    externalTabRequest={missionTabRequest}
+                    onStartScan={handleStartScan}
+                    onOpenCentres={handleNavigateCentres}
+                    onNavigateImpact={handleNavigateDashboard}
+                    onTabChange={setMissionTabLabel}
+                  />
+                </Suspense>
+              </KeepAliveView>
+            )}
 
-                  {activeSection === "centres" && (
-                    <Suspense fallback={<CentresSkeleton language={language} />}>
-                      <RecyclingCentersSection
-                        language={language}
-                        selectedCategory={centerCategory}
-                        detectedCategories={activeDetectedCategories}
-                        onSelectCategory={setCenterCategory}
-                        onNavigateImpact={() => navigateToSection("dashboard")}
-                        onNotify={notify}
-                      />
-                    </Suspense>
-                  )}
-
-                  {activeSection === "mission" && (
-                    <Suspense fallback={<MissionSkeleton language={language} />}>
-                      <MissionAndFaqSection
-                        language={language}
-                        totalScans={ecoData.history.length}
-                        distinctCategoriesCount={
-                          new Set(ecoData.history.map((item) => item.category)).size
-                        }
-                        ecoScore={ecoData.score}
-                        externalTabRequest={missionTabRequest}
-                        onStartScan={handleStartScan}
-                        onOpenCentres={() => navigateToSection("centres")}
-                        onNavigateImpact={() => navigateToSection("dashboard")}
-                        onTabChange={setMissionTabLabel}
-                      />
-                    </Suspense>
-                  )}
-                </motion.div>
-              </AnimatePresence>
+            {/* Admin-Gated EVO Intelligence Portal (kept alive once opened) */}
+            {hasVisitedIntelligence && (
+              <KeepAliveView sectionId="intelligence" active={intelligenceOpen}>
+                <Suspense fallback={<DashboardSkeleton language={language} />}>
+                  <EvoIntelligenceSection
+                    onAdminStateChange={setIsEvoAdmin}
+                    onNotify={notify}
+                  />
+                </Suspense>
+              </KeepAliveView>
             )}
           </main>
 
@@ -1651,6 +1778,7 @@ export default function App() {
             language={language}
             activeSection={activeSection}
             onSelectSection={navigateToSection}
+            onPrefetchSection={prefetchSectionChunk}
             onLanguageChange={setLanguage}
             sidebarCollapsed={sidebarCollapsed}
           />
@@ -1660,12 +1788,12 @@ export default function App() {
           <Suspense fallback={null}>
             <UniversalSearchModal
               open={searchOpen}
-              onClose={() => setSearchOpen(false)}
+              onClose={handleCloseSearchModal}
               language={language}
               savedSessions={savedSessions}
               recentVisits={recentVisits}
               onSelectSection={navigateToSection}
-              onSelectMaterial={(cat) => handleSelectMaterial(cat, true)}
+              onSelectMaterial={handleSelectMaterialAndNavigate}
               onOpenSavedSession={handleOpenSavedSession}
               onRunQuickAction={handleRunQuickAction}
               onSelectRecentVisit={handleSelectRecentVisit}
@@ -1729,7 +1857,7 @@ export default function App() {
               configured={supabaseConfigured}
               user={supabaseUser}
               isEvoAdmin={isEvoAdmin}
-              onClose={() => setAccountModalOpen(false)}
+              onClose={handleCloseAccountModal}
               onAuthChanged={() => void refreshSupabaseIdentityAndAdmin()}
               onOpenIntelligence={openIntelligencePortal}
             />

@@ -31,8 +31,8 @@ self.onmessage = (event: MessageEvent<SobelWorkerRequest>) => {
   try {
     let rgba: Uint8ClampedArray;
     if (msg.bitmap) {
+      const canvas = new OffscreenCanvas(msg.width, msg.height);
       try {
-        const canvas = new OffscreenCanvas(msg.width, msg.height);
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         if (!ctx) {
           throw new Error("OffscreenCanvas 2D context unavailable in Sobel worker.");
@@ -40,6 +40,8 @@ self.onmessage = (event: MessageEvent<SobelWorkerRequest>) => {
         ctx.drawImage(msg.bitmap, 0, 0, msg.width, msg.height);
         rgba = ctx.getImageData(0, 0, msg.width, msg.height).data;
       } finally {
+        canvas.width = 0;
+        canvas.height = 0;
         msg.bitmap.close();
       }
     } else if (msg.rgbaBuffer) {

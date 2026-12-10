@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -59,7 +59,7 @@ interface DashboardSectionProps {
   onNavigateHome?: () => void;
 }
 
-export function DashboardSection({
+export const DashboardSection = memo(function DashboardSection({
   language,
   ecoData,
   savedSessions = [],
@@ -411,17 +411,12 @@ export function DashboardSection({
           )}
         </div>
 
-        {/* Active Dashboard Tab Content */}
-        <AnimatePresence mode="wait">
-          {activeTab === "overview" && (
-            <motion.div
-              key="tab-overview"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.18, ease: ECO_EASE }}
-              className="mt-4 space-y-4"
-            >
+        {/* Active Dashboard Tab Content (instant non-blocking swap) */}
+        {activeTab === "overview" && (
+          <div
+            key="tab-overview"
+            className="eco-tab-enter mt-4 space-y-4"
+          >
               {totalScans === 0 && (
                 <div
                   data-testid="dashboard-empty-guide"
@@ -533,18 +528,14 @@ export function DashboardSection({
                   </button>
                 </div>
               )}
-            </motion.div>
-          )}
+          </div>
+        )}
 
-          {activeTab === "achievements" && (
-            <motion.div
-              key="tab-achievements"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.18, ease: ECO_EASE }}
-              className="mt-4 rounded-2xl border border-[var(--eco-border)] bg-[var(--eco-surface)] p-5"
-            >
+        {activeTab === "achievements" && (
+          <div
+            key="tab-achievements"
+            className="eco-tab-enter mt-4 rounded-2xl border border-[var(--eco-border)] bg-[var(--eco-surface)] p-5"
+          >
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--eco-border-subtle)] pb-4">
                 <div>
                   <h2 className="font-sans text-base font-semibold text-[var(--eco-ink)]">
@@ -714,18 +705,14 @@ export function DashboardSection({
                   ))}
                 </div>
               )}
-            </motion.div>
-          )}
+          </div>
+        )}
 
-          {activeTab === "activity" && (
-            <motion.div
-              key="tab-activity"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.18, ease: ECO_EASE }}
-              className="mt-4 grid grid-cols-1 gap-5 lg:grid-cols-12"
-            >
+        {activeTab === "activity" && (
+          <div
+            key="tab-activity"
+            className="eco-tab-enter mt-4 grid grid-cols-1 gap-5 lg:grid-cols-12"
+          >
               {/* Saved Detection Sessions */}
               <div
                 className="rounded-2xl border border-[var(--eco-border)] bg-[var(--eco-surface)] p-5 lg:col-span-5"
@@ -969,9 +956,8 @@ export function DashboardSection({
                   </div>
                 )}
               </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
+          </div>
+        )}
       </div>
 
       {/* Accessible In-App Clear History Confirmation Modal */}
@@ -1052,4 +1038,4 @@ export function DashboardSection({
       </AnimatePresence>
     </section>
   );
-}
+});

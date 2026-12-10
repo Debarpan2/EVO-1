@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import {
   AlertTriangle,
   BatteryCharging,
@@ -65,7 +65,7 @@ interface EWasteSectionProps {
   onNotify?: (notice: ToastInput) => void;
 }
 
-export function EWasteSection({
+export const EWasteSection = memo(function EWasteSection({
   language,
   records,
   savedSessions,
@@ -161,7 +161,11 @@ export function EWasteSection({
     try {
       const response = await fetch("/api/recycling-centers", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "EVO-Client",
+        },
         body: JSON.stringify({
           category: "E-Waste",
           locationQuery: params.locationQuery,
@@ -1124,4 +1128,4 @@ export function EWasteSection({
       </div>
     </section>
   );
-}
+});

@@ -10,6 +10,7 @@ interface LeafletMapPreviewProps {
   coords: GeoCoordinates | null;
   locationLabel?: string;
   heightClassName?: string;
+  isActive?: boolean;
 }
 
 const DEFAULT_CENTER: [number, number] = [12.9716, 77.5946];
@@ -31,6 +32,7 @@ export function LeafletMapPreview({
   coords,
   locationLabel,
   heightClassName = "h-[250px] sm:h-[290px]",
+  isActive = true,
 }: LeafletMapPreviewProps) {
   const isBn = language === "bn";
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -133,6 +135,15 @@ export function LeafletMapPreview({
     marker.setLatLng(target);
     marker.setIcon(createPinIcon(Boolean(coords)));
   }, [coords]);
+
+  // Recalculate Leaflet container dimensions whenever a kept-alive Centres tab becomes visible again
+  useEffect(() => {
+    if (!isActive || !mapRef.current) return;
+    const rafId = window.requestAnimationFrame(() => {
+      mapRef.current?.invalidateSize({ animate: false });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isActive]);
 
   const handleRetryTiles = () => {
     if (!tileLayerRef.current) return;

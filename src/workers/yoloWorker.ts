@@ -72,7 +72,10 @@ let cachedModelUrl: string | null = null;
 
 function configureOrt(): void {
   if (ortConfigured) return;
-  ort.env.wasm.wasmPaths = ORT_WASM_CDN_PATH;
+  ort.env.wasm.wasmPaths =
+    typeof self !== "undefined" && self.location?.origin && self.location.origin !== "null"
+      ? `${self.location.origin.replace(/\/+$/, "")}${ORT_WASM_CDN_PATH}`
+      : ORT_WASM_CDN_PATH;
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.simd = true;
   ort.env.wasm.proxy = false;
@@ -148,8 +151,8 @@ self.onmessage = async (event: MessageEvent<YoloWorkerRequest>) => {
     let rgba: Uint8ClampedArray;
 
     if (msg.bitmap) {
+      const canvas = new OffscreenCanvas(targetSize, targetSize);
       try {
-        const canvas = new OffscreenCanvas(targetSize, targetSize);
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         if (!ctx) {
           throw new Error("OffscreenCanvas 2D context unavailable in YOLO worker.");
@@ -169,6 +172,8 @@ self.onmessage = async (event: MessageEvent<YoloWorkerRequest>) => {
         );
         rgba = ctx.getImageData(0, 0, targetSize, targetSize).data;
       } finally {
+        canvas.width = 0;
+        canvas.height = 0;
         msg.bitmap.close();
       }
     } else if (msg.rgbaBuffer) {

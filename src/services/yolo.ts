@@ -116,14 +116,17 @@ export async function fetchHealthManifest(): Promise<HealthManifest | null> {
         const json = (await res.json()) as {
           status?: string;
           aiConfigured?: boolean;
-          localModels?: { dwsg?: string | null; v2?: string | null };
+          localModels?: { dwsg?: string | null; v2?: string | null; v2Onnx?: string | null };
         };
+        const resolvedV2 =
+          typeof json.localModels?.v2Onnx === "string"
+            ? json.localModels.v2Onnx
+            : typeof json.localModels?.v2 === "string"
+              ? json.localModels.v2
+              : WASTE_YOLO_V2_MODEL_URL;
         const localModels: LocalModelManifest = {
           dwsg: typeof json.localModels?.dwsg === "string" ? json.localModels.dwsg : null,
-          v2:
-            typeof json.localModels?.v2 === "string"
-              ? json.localModels.v2
-              : WASTE_YOLO_V2_MODEL_URL,
+          v2: resolvedV2,
         };
         cachedManifest = localModels;
         return {
@@ -459,20 +462,21 @@ export async function runYoloLocalization(
         let request: YoloWorkerRequest;
         let transferables: Transferable[] = [];
 
+        let createdBitmap: ImageBitmap | null = null;
         if (
           typeof createImageBitmap === "function" &&
           typeof OffscreenCanvas !== "undefined"
         ) {
-          const bitmap = await createImageBitmap(resolved.image);
+          createdBitmap = await createImageBitmap(resolved.image);
           request = {
             id,
             type: "localize",
             modelUrl,
             naturalWidth: resolved.naturalWidth,
             naturalHeight: resolved.naturalHeight,
-            bitmap,
+            bitmap: createdBitmap,
           };
-          transferables = [bitmap];
+          transferables = [createdBitmap];
         } else {
           const { rgba } = createLetterboxedRgbaOnMainThread(
             resolved.image,
@@ -494,7 +498,19 @@ export async function runYoloLocalization(
           transferables = [buf];
         }
 
-        const res = await sendWorkerMessage(worker, request, transferables);
+        let res: YoloWorkerResponse;
+        try {
+          res = await sendWorkerMessage(worker, request, transferables);
+        } catch (sendErr) {
+          if (createdBitmap) {
+            try {
+              createdBitmap.close();
+            } catch {
+              // Already transferred or closed
+            }
+          }
+          throw sendErr;
+        }
         if (!res.ok || res.type !== "localize") {
           throw new Error(res.ok ? "Unexpected YOLO worker response type." : res.error);
         }

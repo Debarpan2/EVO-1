@@ -22,6 +22,12 @@ import {
   coerceEWasteUsabilityStatus,
   type EWasteDetectionMetadata,
 } from "./ewaste";
+import {
+  extractItemsArrayFromParsed,
+  inferSceneBoxSpace,
+  normalizeBox2dFlexible,
+  normalizeEvoCategory,
+} from "./geminiResponseParser";
 
 export interface GeminiVisionObjectRaw {
   matched_proposal_id?: string;
@@ -68,9 +74,22 @@ export interface GeminiVisionBatchImageResult {
 export interface GeminiVisionBatchScanPayload {
   image_results: GeminiVisionBatchImageResult[];
   imageResultsById: Record<string, GeminiVisionScanPayload>;
+  missingImageIds?: string[];
+  partialBatch?: boolean;
   modelUsed?: string;
   serverPerf?: import("./scanTelemetry").GeminiServerPerfMetadata;
 }
+
+/** Minimum local ONNX confidence required before emitting a locally detected fallback category. */
+export const LOCAL_FALLBACK_RELIABLE_CONFIDENCE = 0.45;
+
+/** Exact user-facing notice when Flash-Lite is unavailable and local CV detections are displayed. */
+export const FLASH_LITE_UNAVAILABLE_NOTICE =
+  "AI classification temporarily unavailable. Showing locally detected results.";
+
+/** Exact user-facing notice when optional Hydrogen reasoning is unavailable. */
+export const HYDROGEN_UNAVAILABLE_NOTICE =
+  "Advanced reasoning temporarily unavailable. Your waste scan results are still available.";
 
 export function createEmptyCategoryCounts(): Record<WasteCategory, number> {
   return {
@@ -86,28 +105,14 @@ export function createEmptyCategoryCounts(): Record<WasteCategory, number> {
 }
 
 /**
- * Strictly normalizes a normalized bounding box [ymin, xmin, ymax, xmax] in 0..1000 space.
+ * Strictly normalizes a bounding box [ymin, xmin, ymax, xmax] into 0..1000 space,
+ * supporting [0..1], [0..100], and [0..1000] coordinates safely.
  */
-export function sanitizeBox2d(raw: unknown): NormalizedBox | null {
-  if (!Array.isArray(raw) || raw.length < 4) return null;
-  const nums = raw.slice(0, 4).map((n) => Number(n));
-  if (nums.some((n) => !Number.isFinite(n))) return null;
-
-  const maxVal = Math.max(...nums);
-  const scale = maxVal <= 1.05 ? 1000 : 1;
-
-  const y1 = Math.max(0, Math.min(1000, Math.round(nums[0] * scale)));
-  const x1 = Math.max(0, Math.min(1000, Math.round(nums[1] * scale)));
-  const y2 = Math.max(0, Math.min(1000, Math.round(nums[2] * scale)));
-  const x2 = Math.max(0, Math.min(1000, Math.round(nums[3] * scale)));
-
-  const ymin = Math.min(y1, y2);
-  const ymax = Math.max(y1, y2);
-  const xmin = Math.min(x1, x2);
-  const xmax = Math.max(x1, x2);
-
-  if (xmax - xmin < 10 || ymax - ymin < 10) return null;
-  return [ymin, xmin, ymax, xmax];
+export function sanitizeBox2d(
+  raw: unknown,
+  sceneSpaceHint?: ReturnType<typeof inferSceneBoxSpace>
+): NormalizedBox | null {
+  return normalizeBox2dFlexible(raw, sceneSpaceHint);
 }
 
 /**
@@ -115,73 +120,95 @@ export function sanitizeBox2d(raw: unknown): NormalizedBox | null {
  * into EcoSort AI's exact 8 WasteCategory values, defaulting unrecognized values to "Other".
  */
 export function strictMapWasteCategory(raw: unknown): WasteCategory {
-  if (typeof raw !== "string") return "Other";
-  const cleaned = raw.trim().toLowerCase();
-  if (!cleaned || cleaned === "other" || cleaned === "others") return "Other";
-
-  const exact = coerceCategory(cleaned);
-  if (exact !== "Other") return exact;
-
-  if (/(cardboard|corrugat|carton|shipping box|shoe box)/.test(cleaned)) return "Cardboard";
-  if (/(metal|alumin|steel|tin|iron|copper|brass|foil|soda can|beverage can)/.test(cleaned)) return "Metal";
-  if (/(plastic|pet|hdpe|ldpe|poly|polymer|acrylic|nylon|styrofoam|wrapper)/.test(cleaned)) return "Plastic";
-  if (/(paper|newspaper|magazine|notebook|document|receipt|envelope|flyer)/.test(cleaned)) return "Paper";
-  if (/(organic|compost|biodegrad|food|fruit|vegetable|banana|peel|leaf|leaves|wood|plant)/.test(cleaned)) return "Organic";
-  if (/(glass|jar|wine bottle|beer bottle|mirror|ceramic)/.test(cleaned)) return "Glass";
-  if (/(textile|fabric|cloth|garment|shirt|jeans|cotton|wool|shoe|apparel)/.test(cleaned)) return "Textile";
-
-  return "Other";
+  return normalizeEvoCategory(raw);
 }
 
 /**
- * Normalizes raw server response from POST /api/vision-scan into strict 8-category objects.
+ * Normalizes raw server response from POST /api/vision-scan (or /api/analyze) into strict
+ * 8-category objects, accepting `{ objects }`, `{ items }`, `{ detections }`, `{ o }`,
+ * or bare top-level arrays `[...]` and normalizing minor field mismatches safely.
  */
 export function normalizeGeminiVisionScan(raw: unknown): GeminiVisionScanPayload {
-  const root = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
-  const rawObjects = Array.isArray(root.objects) ? root.objects : [];
+  const root = typeof raw === "object" && raw !== null && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+  const rawObjects =
+    extractItemsArrayFromParsed(raw, ["objects", "items", "detections", "results", "o", "analyses"]) ?? [];
+
+  const sceneSpace = inferSceneBoxSpace(
+    rawObjects.map((item) => {
+      if (typeof item !== "object" || item === null) return null;
+      const rec = item as Record<string, unknown>;
+      return rec.box_2d ?? rec.box2d ?? rec.b ?? rec.bbox ?? rec.box;
+    })
+  );
 
   const objects: GeminiVisionObjectRaw[] = [];
   for (const item of rawObjects) {
     if (typeof item !== "object" || item === null) continue;
     const rec = item as Record<string, unknown>;
     if (rec.is_background_surface === true) continue;
-    const box2d = sanitizeBox2d(rec.box_2d ?? rec.box2d);
+    const box2d = sanitizeBox2d(
+      rec.box_2d ?? rec.box2d ?? rec.b ?? rec.bbox ?? rec.box,
+      sceneSpace
+    );
     if (!box2d) continue;
 
-    const category = strictMapWasteCategory(rec.category);
+    const category = strictMapWasteCategory(
+      rec.category ?? rec.dashboardCategory ?? rec.dashboard_category ?? rec.c
+    );
     const guide = MATERIAL_DATABASE[category];
+    const rawLabel =
+      rec.label ?? rec.itemName ?? rec.item_name ?? rec.refinedTitle ?? rec.refined_title ?? rec.name ?? rec.l;
     const label =
-      typeof rec.label === "string" && rec.label.trim()
-        ? rec.label.trim().slice(0, 80)
+      typeof rawLabel === "string" && rawLabel.trim()
+        ? rawLabel.trim().slice(0, 80)
         : `${guide.name} Item`;
 
     // Reject background surfaces / furniture / empty space if returned despite prompt rules
     if (isBackgroundLabel(label)) continue;
 
+    const rawConf = rec.confidence ?? rec.p ?? rec.score;
     const hasConfidence =
-      typeof rec.confidence === "number" && Number.isFinite(rec.confidence);
-    const confidence = hasConfidence ? clamp01(rec.confidence as number) : 0;
-    const is_uncertain = rec.is_uncertain === true || (hasConfidence && confidence < 0.45);
-    const condition_notes =
-      typeof rec.condition_notes === "string" && rec.condition_notes.trim()
-        ? rec.condition_notes.trim()
-        : undefined;
+      typeof rawConf === "number" && Number.isFinite(rawConf);
+    const normalizedConf = hasConfidence
+      ? (rawConf as number) > 1 && (rawConf as number) <= 100
+        ? (rawConf as number) / 100
+        : (rawConf as number)
+      : 0;
+    const confidence = hasConfidence ? clamp01(normalizedConf) : 0;
+    const is_uncertain =
+      rec.is_uncertain === true ||
+      rec.isUncertain === true ||
+      rec.u === true ||
+      (hasConfidence && confidence < 0.45);
 
-    const strOpt = (key: string): string | undefined => {
-      const v = rec[key];
-      return typeof v === "string" && v.trim() ? v.trim() : undefined;
+    const strOpt = (...keys: string[]): string | undefined => {
+      for (const key of keys) {
+        const v = rec[key];
+        if (typeof v === "string" && v.trim()) return v.trim();
+      }
+      return undefined;
     };
-    const arrOpt = (key: string): string[] | undefined => {
-      const v = rec[key];
-      if (!Array.isArray(v)) return undefined;
-      const cleaned = v
-        .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-        .map((s) => s.trim())
-        .slice(0, 4);
-      return cleaned.length > 0 ? cleaned : undefined;
+    const arrOpt = (...keys: string[]): string[] | undefined => {
+      for (const key of keys) {
+        const v = rec[key];
+        if (!Array.isArray(v)) continue;
+        const cleaned = v
+          .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+          .map((s) => s.trim())
+          .slice(0, 4);
+        if (cleaned.length > 0) return cleaned;
+      }
+      return undefined;
     };
 
-    const matchedProposalRaw = strOpt("matched_proposal_id");
+    const condition_notes = strOpt("condition_notes", "conditionNotes", "materialDetails", "material_details", "n");
+    const matchedProposalRaw = strOpt("matched_proposal_id", "matchedProposalId", "proposal_id", "proposalId");
+    const canBeReusedRaw = rec.can_be_reused ?? rec.canBeReused;
+    const isEwasteRaw = rec.is_ewaste ?? rec.isEWaste;
+    const containsBatteryRaw = rec.contains_battery ?? rec.containsBattery;
+
     objects.push({
       matched_proposal_id: matchedProposalRaw ? matchedProposalRaw.toUpperCase() : undefined,
       label,
@@ -192,24 +219,24 @@ export function normalizeGeminiVisionScan(raw: unknown): GeminiVisionScanPayload
       is_background_surface: false,
       box_2d: box2d,
       condition_notes,
-      material_type: strOpt("material_type"),
-      disposal_instructions: strOpt("disposal_instructions"),
-      preparation_steps: arrOpt("preparation_steps"),
-      can_be_recycled: strOpt("can_be_recycled"),
-      how_to_recycle: strOpt("how_to_recycle"),
-      can_be_reused: typeof rec.can_be_reused === "boolean" ? rec.can_be_reused : undefined,
-      reuse_guidance: strOpt("reuse_guidance"),
-      environmental_impact: strOpt("environmental_impact"),
-      why_disposal_matters: strOpt("why_disposal_matters"),
-      how_recycling_helps: strOpt("how_recycling_helps"),
-      practical_recommendations: arrOpt("practical_recommendations"),
-      hazardous_warning: strOpt("hazardous_warning"),
-      is_ewaste: typeof rec.is_ewaste === "boolean" ? rec.is_ewaste : undefined,
-      ewaste_status: strOpt("ewaste_status"),
-      ewaste_subcategory: strOpt("ewaste_subcategory"),
-      ewaste_materials: strOpt("ewaste_materials"),
+      material_type: strOpt("material_type", "materialType", "material", "m"),
+      disposal_instructions: strOpt("disposal_instructions", "disposalInstructions", "disposalMethod", "disposal_method"),
+      preparation_steps: arrOpt("preparation_steps", "preparationSteps"),
+      can_be_recycled: strOpt("can_be_recycled", "canBeRecycled", "recyclability"),
+      how_to_recycle: strOpt("how_to_recycle", "howToRecycle"),
+      can_be_reused: typeof canBeReusedRaw === "boolean" ? canBeReusedRaw : undefined,
+      reuse_guidance: strOpt("reuse_guidance", "reuseGuidance", "reuseIdea", "reuse_idea"),
+      environmental_impact: strOpt("environmental_impact", "environmentalImpact"),
+      why_disposal_matters: strOpt("why_disposal_matters", "whyDisposalMatters"),
+      how_recycling_helps: strOpt("how_recycling_helps", "howRecyclingHelps"),
+      practical_recommendations: arrOpt("practical_recommendations", "practicalRecommendations"),
+      hazardous_warning: strOpt("hazardous_warning", "hazardousWarning", "h"),
+      is_ewaste: typeof isEwasteRaw === "boolean" ? isEwasteRaw : undefined,
+      ewaste_status: strOpt("ewaste_status", "ewasteStatus"),
+      ewaste_subcategory: strOpt("ewaste_subcategory", "ewasteSubcategory"),
+      ewaste_materials: strOpt("ewaste_materials", "ewasteMaterials"),
       contains_battery:
-        typeof rec.contains_battery === "boolean" ? rec.contains_battery : undefined,
+        typeof containsBatteryRaw === "boolean" ? containsBatteryRaw : undefined,
     });
   }
 
@@ -219,7 +246,11 @@ export function normalizeGeminiVisionScan(raw: unknown): GeminiVisionScanPayload
   }
 
   const summary =
-    typeof root.summary === "string" && root.summary.trim() ? root.summary.trim() : undefined;
+    typeof root.summary === "string" && root.summary.trim()
+      ? root.summary.trim()
+      : typeof root.sceneSummary === "string" && root.sceneSummary.trim()
+        ? root.sceneSummary.trim()
+        : undefined;
 
   return {
     summary,
@@ -235,7 +266,8 @@ export function normalizeGeminiVisionScan(raw: unknown): GeminiVisionScanPayload
  */
 export function normalizeGeminiVisionBatchScan(
   raw: unknown,
-  expectedImageIds?: readonly string[]
+  expectedImageIds?: readonly string[],
+  options?: { allowPartial?: boolean }
 ): GeminiVisionBatchScanPayload {
   const root = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
   const rawResults = Array.isArray(root.image_results) ? root.image_results : null;
@@ -251,7 +283,12 @@ export function normalizeGeminiVisionBatchScan(
     if (!entry || typeof entry !== "object") continue;
     const rec = entry as Record<string, unknown>;
     const imageId = typeof rec.image_id === "string" ? rec.image_id.trim() : "";
-    if (!imageId || imageResultsById[imageId]) continue;
+    if (!imageId) continue;
+    if (imageResultsById[imageId]) {
+      throw new Error(
+        `Grouped vision response contained duplicate image_id "${imageId}".`
+      );
+    }
 
     const payload = normalizeGeminiVisionScan({
       objects: rec.objects,
@@ -263,18 +300,26 @@ export function normalizeGeminiVisionBatchScan(
     imageResultsById[imageId] = payload;
   }
 
+  let missingImageIds: string[] = [];
   if (expectedImageIds && expectedImageIds.length > 0) {
-    const missing = expectedImageIds.filter((id) => !imageResultsById[id]);
-    if (missing.length > 0) {
-      throw new Error(
-        `Grouped vision response missing image result(s) for: ${missing.join(", ")}.`
-      );
+    missingImageIds = expectedImageIds.filter((id) => !imageResultsById[id]);
+    if (missingImageIds.length > 0) {
+      const canAllowPartial =
+        options?.allowPartial === true && image_results.length > 0;
+      if (!canAllowPartial) {
+        throw new Error(
+          `Grouped vision response missing image result(s) for: ${missingImageIds.join(", ")}.`
+        );
+      }
     }
   }
 
   return {
     image_results,
     imageResultsById,
+    ...(missingImageIds.length > 0
+      ? { missingImageIds, partialBatch: true }
+      : {}),
     modelUsed,
   };
 }
@@ -632,6 +677,24 @@ export function isConfirmedClassifiedObject(
   return true;
 }
 
+/** Returns true strictly when classified by Gemini Flash-Lite AI (fused or gemini). */
+export function isAiClassifiedObject(
+  obj: Pick<YoloDetectedObject, "classificationStatus" | "detectionSource"> | null | undefined
+): boolean {
+  if (!obj) return false;
+  if (obj.classificationStatus === "local_fallback" || obj.classificationStatus === "unclassified") {
+    return false;
+  }
+  return obj.detectionSource === "fused" || obj.detectionSource === "gemini" || obj.classificationStatus === "confirmed";
+}
+
+/** Returns true when classified via local CV fallback (reliable local YOLO class prediction). */
+export function isLocalFallbackObject(
+  obj: Pick<YoloDetectedObject, "classificationStatus"> | null | undefined
+): boolean {
+  return Boolean(obj && obj.classificationStatus === "local_fallback");
+}
+
 function computeBoxContainment(a: NormalizedBox, b: NormalizedBox): number {
   const [ay1, ax1, ay2, ax2] = a;
   const [by1, bx1, by2, bx2] = b;
@@ -714,7 +777,7 @@ export function fuseYoloProposalsWithGemini(params: {
         if (claimedProposalIds.has(prop.proposalId)) continue;
         const iou = computeBoxIoU(gem.box_2d, prop.box2d);
         const containment = computeBoxContainment(gem.box_2d, prop.box2d);
-        const spatialMatch = iou >= iouThreshold || containment >= 0.65;
+        const spatialMatch = iou >= Math.min(0.3, iouThreshold) || containment >= 0.55;
         if (spatialMatch) {
           const score = Math.max(iou, containment * 0.85);
           if (score > bestScore) {
@@ -895,6 +958,168 @@ export function buildProvisionalUnclassifiedObjects(
   return {
     objects,
     categoryCounts: createEmptyCategoryCounts(),
+  };
+}
+
+export interface LocalCvFallbackResult extends HybridFusionResult {
+  locallyClassifiedCount: number;
+  unclassifiedCount: number;
+}
+
+/**
+ * Guaranteed Category Display fallback when Gemini Flash-Lite fails, times out,
+ * hits quota exhaustion (429), returns malformed JSON, or is offline:
+ *
+ * - Proposals with a reliable local ONNX waste category (`localCategory` present AND
+ *   `confidence >= minReliableConfidence`) are emitted as `classificationStatus: "local_fallback"`
+ *   with their mapped canonical waste category, local disposal guidance from MATERIAL_DATABASE,
+ *   and honest "Locally Detected" provenance.
+ * - Uncertain / low-confidence proposals (or proposals lacking a reliable local category)
+ *   NEVER fabricate a waste category: they are emitted as `classificationStatus: "unclassified"`
+ *   ("Unclassified · Needs Review") with `category: undefined`.
+ */
+export function buildLocalCvFallbackObjects(
+  proposals: readonly YoloLocalizationProposal[],
+  imageWidth: number,
+  imageHeight: number,
+  sourceImageId?: string,
+  failureReason?: string,
+  minReliableConfidence = LOCAL_FALLBACK_RELIABLE_CONFIDENCE
+): LocalCvFallbackResult {
+  const safeW = Math.max(1, Math.round(imageWidth));
+  const safeH = Math.max(1, Math.round(imageHeight));
+  const categoryCounts = createEmptyCategoryCounts();
+  let locallyClassifiedCount = 0;
+  let unclassifiedCount = 0;
+
+  const sorted = [...proposals].sort((a, b) => {
+    const rowA = Math.floor(((a.box2d[0] + a.box2d[2]) / 2) / 180);
+    const rowB = Math.floor(((b.box2d[0] + b.box2d[2]) / 2) / 180);
+    if (rowA !== rowB) return rowA - rowB;
+    return a.box2d[1] - b.box2d[1];
+  });
+
+  const objects: YoloDetectedObject[] = sorted.slice(0, 16).map((prop, idx) => {
+    const seq = idx + 1;
+    const objectId = `OBJ-${String(seq).padStart(2, "0")}`;
+    const [ymin, xmin, ymax, xmax] = prop.box2d;
+    const pixelBox: [number, number, number, number] = [
+      Math.round((xmin / 1000) * safeW),
+      Math.round((ymin / 1000) * safeH),
+      Math.max(1, Math.round((xmax / 1000) * safeW)),
+      Math.max(1, Math.round((ymax / 1000) * safeH)),
+    ];
+
+    const hasReliableLocalClass =
+      Boolean(prop.localCategory) && prop.confidence >= minReliableConfidence;
+
+    if (hasReliableLocalClass && prop.localCategory) {
+      const cat = prop.localCategory;
+      const guide = MATERIAL_DATABASE[cat];
+      const displayLabel = prop.localLabel || guide.name;
+      locallyClassifiedCount += 1;
+      categoryCounts[cat] += 1;
+
+      const wasteClassification =
+        cat === "Organic"
+          ? "Biodegradable"
+          : cat === "Textile"
+            ? "Reusable"
+            : cat === "Other"
+              ? "Non-recyclable"
+              : "Recyclable";
+
+      return {
+        objectId,
+        yoloId: prop.localClassIndex ?? 0,
+        index: seq,
+        detectedClass: guide.name,
+        displayLabel,
+        category: cat,
+        classificationStatus: "local_fallback",
+        yoloProposalId: prop.proposalId,
+        sourceImageId,
+        detectionSource: prop.origin === "v2" ? "yolo-v2" : "onnx-local",
+        conditionNotes:
+          "Locally detected by on-device YOLO while cloud AI classification was unavailable.",
+        confidence: prop.confidence,
+        hasConfidence: true,
+        isLowConfidence: prop.confidence < 0.6,
+        pixelBox,
+        box2d: prop.box2d,
+        polygon: [],
+        hasSegmentation: false,
+        accentColor: guide.color,
+        analysisStatus: "ready",
+        analysis: {
+          objectId,
+          detectedObjectName: displayLabel,
+          refinedTitle: displayLabel,
+          materialType: guide.resinOrSpec,
+          materialDetails:
+            "Locally detected via on-device YOLO waste classifier (cloud AI unavailable).",
+          uncertaintyNote:
+            "Classified locally without cloud AI verification — confirm material markings before disposal.",
+          wasteClassification,
+          dashboardCategory: cat,
+          isUncertain: prop.confidence < 0.65,
+          disposalInstructions: `Place in ${guide.binLabel}. ${guide.instructions[0] ?? ""}`.trim(),
+          preparationSteps: guide.instructions.slice(0, 3),
+          canBeRecycled: guide.streamType === "recyclable" ? "Yes" : "No",
+          howToRecycle: guide.instructions.join(" "),
+          specialCollectionRequired: cat === "Other" || cat === "Glass",
+          specialCollectionNote: guide.avoidExamples.length > 0 ? `Avoid mixing with: ${guide.avoidExamples.join(", ")}.` : "",
+          canBeReused: cat === "Glass" || cat === "Textile" || cat === "Cardboard",
+          reuseGuidance: guide.reuseIdea || (
+            cat === "Textile"
+              ? "Clean textiles in wearable condition can be donated before recycling."
+              : "Reuse clean containers or packaging before placing them into recycling."
+          ),
+          environmentalImpact: guide.description,
+          whyDisposalMatters: guide.summary,
+          howRecyclingHelps: guide.description,
+          practicalRecommendations: guide.instructions.slice(0, 3),
+          hazardousWarning: "",
+        },
+      };
+    }
+
+    // Uncertain or classless local region: NEVER fabricate a category!
+    unclassifiedCount += 1;
+    return {
+      objectId,
+      yoloId: 0,
+      index: seq,
+      detectedClass: "Unclassified",
+      displayLabel: "Unclassified Object (Needs Review)",
+      category: undefined,
+      classificationStatus: "unclassified",
+      yoloProposalId: prop.proposalId,
+      sourceImageId,
+      detectionSource: "yolo-proposal",
+      conditionNotes:
+        failureReason ||
+        "Low-confidence local detection — needs review or AI classification retry.",
+      confidence: prop.confidence,
+      hasConfidence: true,
+      isLowConfidence: true,
+      pixelBox,
+      box2d: prop.box2d,
+      polygon: [],
+      hasSegmentation: false,
+      accentColor: "#F59E0B",
+      analysisStatus: "error",
+      analysisError:
+        failureReason || "Needs review — local confidence below reliable category threshold.",
+      analysis: null,
+    };
+  });
+
+  return {
+    objects,
+    categoryCounts,
+    locallyClassifiedCount,
+    unclassifiedCount,
   };
 }
 

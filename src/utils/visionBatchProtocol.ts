@@ -1,4 +1,10 @@
 import { Type } from "@google/genai";
+import {
+  extractItemsArrayFromParsed,
+  inferSceneBoxSpace,
+  normalizeBox2dFlexible,
+  normalizeEvoCategory,
+} from "./geminiResponseParser.ts";
 
 export const ALLOWED_WASTE_CATEGORIES = [
   "Cardboard",
@@ -301,34 +307,14 @@ export function createZeroCategoryCounts(): Record<CanonicalWasteCategory, numbe
 }
 
 function coerceCanonicalCategory(raw: unknown): CanonicalWasteCategory {
-  if (typeof raw !== "string") return "Other";
-  const trimmed = raw.trim();
-  if ((ALLOWED_WASTE_CATEGORIES as readonly string[]).includes(trimmed)) {
-    return trimmed as CanonicalWasteCategory;
-  }
-  const lower = trimmed.toLowerCase();
-  if (lower === "others") return "Other";
-  for (const cat of ALLOWED_WASTE_CATEGORIES) {
-    if (cat.toLowerCase() === lower) return cat;
-  }
-  return "Other";
+  return normalizeEvoCategory(raw);
 }
 
-function normalizeCompactBox(raw: unknown): [number, number, number, number] | null {
-  if (!Array.isArray(raw) || raw.length < 4) return null;
-  const nums = raw.slice(0, 4).map((v) => Number(v));
-  if (nums.some((n) => !Number.isFinite(n))) return null;
-  const scale = Math.max(...nums) <= 1.05 ? 1000 : 1;
-  const y1 = Math.max(0, Math.min(1000, Math.round(nums[0] * scale)));
-  const x1 = Math.max(0, Math.min(1000, Math.round(nums[1] * scale)));
-  const y2 = Math.max(0, Math.min(1000, Math.round(nums[2] * scale)));
-  const x2 = Math.max(0, Math.min(1000, Math.round(nums[3] * scale)));
-  const ymin = Math.min(y1, y2);
-  const ymax = Math.max(y1, y2);
-  const xmin = Math.min(x1, x2);
-  const xmax = Math.max(x1, x2);
-  if (xmax - xmin < 10 || ymax - ymin < 10) return null;
-  return [ymin, xmin, ymax, xmax];
+function normalizeCompactBox(
+  raw: unknown,
+  sceneSpace?: ReturnType<typeof inferSceneBoxSpace>
+): [number, number, number, number] | null {
+  return normalizeBox2dFlexible(raw, sceneSpace);
 }
 
 const SERVER_BACKGROUND_LABEL_REGEX =
@@ -406,42 +392,61 @@ export function adaptAndHydrateVisionObjects(rawObjects: unknown): {
   const objects: HydratedVisionObject[] = [];
   const category_counts = createZeroCategoryCounts();
 
+  const sceneSpace = inferSceneBoxSpace(
+    list.map((item) => {
+      if (!item || typeof item !== "object") return null;
+      const rec = item as Record<string, unknown>;
+      return rec.b ?? rec.box_2d ?? rec.box2d ?? rec.bbox ?? rec.box;
+    })
+  );
+
   for (const item of list) {
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
     if (rec.is_background_surface === true) continue;
 
-    const box = normalizeCompactBox(rec.b ?? rec.box_2d ?? rec.box2d);
+    const box = normalizeCompactBox(
+      rec.b ?? rec.box_2d ?? rec.box2d ?? rec.bbox ?? rec.box,
+      sceneSpace
+    );
     if (!box) continue;
 
-    const rawLabel = rec.l ?? rec.label;
+    const rawLabel =
+      rec.l ?? rec.label ?? rec.itemName ?? rec.item_name ?? rec.refinedTitle ?? rec.refined_title ?? rec.name;
+    const category = coerceCanonicalCategory(
+      rec.c ?? rec.category ?? rec.dashboardCategory ?? rec.dashboard_category
+    );
     const label =
       typeof rawLabel === "string" && rawLabel.trim()
         ? rawLabel.trim().slice(0, 80)
-        : "";
+        : `${category} Item`;
     if (!label || SERVER_BACKGROUND_LABEL_REGEX.test(label)) continue;
 
-    const category = coerceCanonicalCategory(rec.c ?? rec.category);
     const defaults = CATEGORY_GUIDANCE_DEFAULTS[category];
 
-    const rawMat = rec.m ?? rec.material_type;
+    const rawMat = rec.m ?? rec.material_type ?? rec.materialType ?? rec.material;
     const material_type =
       typeof rawMat === "string" && rawMat.trim()
         ? rawMat.trim().slice(0, 80)
         : category;
 
-    const rawConf = rec.p ?? rec.confidence;
-    const numConf = typeof rawConf === "number" && Number.isFinite(rawConf) ? rawConf : 0.75;
+    const rawConf = rec.p ?? rec.confidence ?? rec.score;
+    const parsedConf = typeof rawConf === "number" ? rawConf : Number(rawConf);
+    const numConf = Number.isFinite(parsedConf)
+      ? parsedConf > 1 && parsedConf <= 100
+        ? parsedConf / 100
+        : parsedConf
+      : 0.75;
     const confidence = Math.max(0, Math.min(1, Number(numConf.toFixed(3))));
 
-    const rawUncertain = rec.u ?? rec.is_uncertain;
+    const rawUncertain = rec.u ?? rec.is_uncertain ?? rec.isUncertain;
     const is_uncertain = rawUncertain === true || confidence < 0.45;
 
-    const rawNotes = rec.n ?? rec.condition_notes;
+    const rawNotes = rec.n ?? rec.condition_notes ?? rec.conditionNotes ?? rec.materialDetails ?? rec.material_details;
     const condition_notes =
       typeof rawNotes === "string" && rawNotes.trim() ? rawNotes.trim().slice(0, 140) : undefined;
 
-    const rawHazard = rec.h ?? rec.hazardous_warning;
+    const rawHazard = rec.h ?? rec.hazardous_warning ?? rec.hazardousWarning;
     const hazardous_warning = hydrateHazardWarning(
       category,
       label,
@@ -449,13 +454,17 @@ export function adaptAndHydrateVisionObjects(rawObjects: unknown): {
       typeof rawHazard === "string" ? rawHazard : undefined
     );
 
-    const disposal_instructions = hydrateDisposalInstruction(
-      category,
-      label,
-      material_type,
-      hazardous_warning,
-      condition_notes
-    );
+    const rawDisposal = rec.disposal_instructions ?? rec.disposalInstructions ?? rec.disposalMethod;
+    const disposal_instructions =
+      typeof rawDisposal === "string" && rawDisposal.trim()
+        ? rawDisposal.trim()
+        : hydrateDisposalInstruction(
+            category,
+            label,
+            material_type,
+            hazardous_warning,
+            condition_notes
+          );
 
     const hydrated: HydratedVisionObject = {
       label,
@@ -483,39 +492,64 @@ export function adaptAndHydrateVisionObjects(rawObjects: unknown): {
 }
 
 /**
- * Maps a parsed Gemini grouped-batch response strictly onto the requested image IDs
- * in exact request order. Rejects missing image entries so mis-mapped or truncated
- * responses never silently mix detections across images.
+ * Maps a parsed Gemini grouped-batch or single-image response strictly onto the requested
+ * image IDs in exact request order. Accepts `{ o }`, `{ objects }`, `{ items }`, `{ detections }`,
+ * or bare `[...]` arrays for single-image responses while preserving strict `image_id` integrity
+ * for multi-image batches so results never mix across images.
  */
 export function adaptCompactVisionBatchResponse(params: {
-  parsed: Record<string, unknown>;
+  parsed: Record<string, unknown> | unknown[];
   expectedImageIds: readonly string[];
 }): AdaptedImageVisionResult[] {
   const { parsed, expectedImageIds } = params;
 
-  // Single-image compact format: { o: [...] } or { objects: [...] }
+  // Bare top-level array `[...]` for single-image responses
+  if (Array.isArray(parsed)) {
+    if (expectedImageIds.length === 1) {
+      const { objects, category_counts } = adaptAndHydrateVisionObjects(parsed);
+      return [
+        {
+          image_id: expectedImageIds[0],
+          objects,
+          category_counts,
+        },
+      ];
+    }
+    throw new Error("Gemini grouped vision response omitted image_results array.");
+  }
+
+  // Single-image compact/canonical/alias wrappers: { o }, { objects }, { items }, { detections }
   if (
     expectedImageIds.length === 1 &&
     !Array.isArray(parsed.r) &&
-    !Array.isArray(parsed.image_results) &&
-    (Array.isArray(parsed.o) || Array.isArray(parsed.objects))
+    !Array.isArray(parsed.image_results)
   ) {
-    const rawList = Array.isArray(parsed.o) ? parsed.o : parsed.objects;
-    const { objects, category_counts } = adaptAndHydrateVisionObjects(rawList);
-    return [
-      {
-        image_id: expectedImageIds[0],
-        objects,
-        category_counts,
-      },
-    ];
+    const singleItems = extractItemsArrayFromParsed(parsed, [
+      "o",
+      "objects",
+      "items",
+      "detections",
+      "analyses",
+    ]);
+    if (singleItems) {
+      const { objects, category_counts } = adaptAndHydrateVisionObjects(singleItems);
+      return [
+        {
+          image_id: expectedImageIds[0],
+          objects,
+          category_counts,
+        },
+      ];
+    }
   }
 
   const rawEntries = Array.isArray(parsed.r)
     ? parsed.r
     : Array.isArray(parsed.image_results)
       ? parsed.image_results
-      : null;
+      : Array.isArray(parsed.results)
+        ? parsed.results
+        : null;
 
   if (!rawEntries) {
     throw new Error("Gemini grouped vision response omitted image_results array.");
@@ -530,8 +564,14 @@ export function adaptCompactVisionBatchResponse(params: {
     if (typeof idRaw !== "string" || !idRaw.trim()) continue;
     const id = idRaw.trim();
     if (!expectedSet.has(id)) continue;
-    if (byId.has(id)) continue;
-    byId.set(id, Array.isArray(rec.o) ? rec.o : Array.isArray(rec.objects) ? rec.objects : []);
+    if (byId.has(id)) {
+      throw new Error(
+        `Gemini grouped vision response contained duplicate image_id "${id}".`
+      );
+    }
+    const itemsList =
+      extractItemsArrayFromParsed(rec, ["o", "objects", "items", "detections", "analyses"]) ?? [];
+    byId.set(id, itemsList);
   }
 
   const missingIds = expectedImageIds.filter((id) => !byId.has(id));
@@ -549,4 +589,103 @@ export function adaptCompactVisionBatchResponse(params: {
       category_counts,
     };
   });
+}
+
+export interface ResilientBatchVisionAdaptation {
+  results: AdaptedImageVisionResult[];
+  missingImageIds: string[];
+  partial: boolean;
+}
+
+/**
+ * Partial-failure-resilient variant for multi-image batches (2..6 images):
+ * preserves all validly classified images while explicitly reporting any omitted
+ * or malformed image IDs so only the failed image(s) fall back to local CV.
+ * Throws only if zero expected images could be mapped or duplicate IDs are present.
+ */
+export function adaptCompactVisionBatchResponseResilient(params: {
+  parsed: unknown;
+  expectedImageIds: readonly string[];
+}): ResilientBatchVisionAdaptation {
+  const { parsed, expectedImageIds } = params;
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Gemini vision response was not a JSON object or array.");
+  }
+  if (expectedImageIds.length <= 1) {
+    const strict = adaptCompactVisionBatchResponse({
+      parsed: parsed as Record<string, unknown> | unknown[],
+      expectedImageIds,
+    });
+    return { results: strict, missingImageIds: [], partial: false };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Gemini grouped vision response was not a JSON object.");
+  }
+
+  const recRoot = parsed as Record<string, unknown>;
+  const rawEntries = Array.isArray(recRoot.r)
+    ? recRoot.r
+    : Array.isArray(recRoot.image_results)
+      ? recRoot.image_results
+      : Array.isArray(recRoot.results)
+        ? recRoot.results
+        : null;
+
+  if (!rawEntries) {
+    throw new Error("Gemini grouped vision response omitted image_results array.");
+  }
+
+  const expectedSet = new Set(expectedImageIds);
+  const byId = new Map<string, unknown[]>();
+  for (const entry of rawEntries) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const idRaw = rec.id ?? rec.image_id;
+    if (typeof idRaw !== "string" || !idRaw.trim()) continue;
+    const id = idRaw.trim();
+    if (!expectedSet.has(id)) continue;
+    if (byId.has(id)) {
+      throw new Error(
+        `Gemini grouped vision response contained duplicate image_id "${id}".`
+      );
+    }
+    // Check that the entry explicitly carries a valid array (not malformed null/string/error)
+    const itemsList = extractItemsArrayFromParsed(rec, [
+      "o",
+      "objects",
+      "items",
+      "detections",
+      "analyses",
+    ]);
+    if (!itemsList) {
+      // Treat malformed per-image entry as missing so that image falls back cleanly to local CV
+      continue;
+    }
+    byId.set(id, itemsList);
+  }
+
+  const missingImageIds = expectedImageIds.filter((id) => !byId.has(id));
+  if (byId.size === 0) {
+    throw new Error(
+      `Gemini grouped vision response omitted results for all image ID(s): ${missingImageIds.join(", ")}.`
+    );
+  }
+
+  const results: AdaptedImageVisionResult[] = [];
+  for (const image_id of expectedImageIds) {
+    if (!byId.has(image_id)) continue;
+    const { objects, category_counts } = adaptAndHydrateVisionObjects(byId.get(image_id));
+    results.push({
+      image_id,
+      objects,
+      category_counts,
+    });
+  }
+
+  return {
+    results,
+    missingImageIds,
+    partial: missingImageIds.length > 0,
+  };
 }

@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useMemo, useState } from "react";
+import { memo, useDeferredValue, useEffect, useMemo, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -33,7 +33,7 @@ interface MaterialsSectionProps {
 
 type StreamFilter = "all" | StreamDisposition;
 
-export function MaterialsSection({
+export const MaterialsSection = memo(function MaterialsSection({
   language,
   selectedCategory,
   onSelectCategory,
@@ -363,18 +363,13 @@ export function MaterialsSection({
 
             {/* Right Dedicated Material Detail Inspector */}
             <div className="lg:col-span-8">
-              <AnimatePresence mode="wait">
-                <motion.div
-                  key={active.id}
-                  id={`material-panel-${active.id}`}
-                  role="tabpanel"
-                  aria-labelledby={`material-tab-${active.id}`}
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
-                  transition={{ duration: 0.18, ease: ECO_EASE }}
-                  className="rounded-2xl border border-[var(--eco-border)] bg-[var(--eco-surface)] p-5 sm:p-6"
-                >
+              <div
+                key={active.id}
+                id={`material-panel-${active.id}`}
+                role="tabpanel"
+                aria-labelledby={`material-tab-${active.id}`}
+                className="eco-tab-enter rounded-2xl border border-[var(--eco-border)] bg-[var(--eco-surface)] p-5 sm:p-6"
+              >
                   <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--eco-border-subtle)] pb-5">
                     <div className="flex items-start gap-3.5">
                       <div
@@ -550,12 +545,11 @@ export function MaterialsSection({
                       </div>
                     </div>
                   </div>
-                </motion.div>
-              </AnimatePresence>
+              </div>
             </div>
           </div>
         )}
       </div>
     </section>
   );
-}
+});

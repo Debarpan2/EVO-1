@@ -6,8 +6,11 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { ThinkingLevel, Type, type GenerateContentResponse } from "@google/genai";
 import {
+  FLASH_LITE_SCAN_MODEL,
+  HYDROGEN_REASONING_MODEL,
   INTERACTIVE_MODEL,
   REASONING_MODEL,
+  assertReasoningModelAllowed,
   getDefaultTimeoutForModel,
 } from "./src/utils/geminiFallback.ts";
 import {
@@ -35,6 +38,8 @@ import {
 import {
   SlidingWindowRateLimiter,
   isSafeHttpUrl,
+  isSafeOrtAssetFilename,
+  validateBase64ImagePayload,
   verifySupabaseAdminToken,
 } from "./src/utils/serverSecurity.ts";
 import {
@@ -44,16 +49,52 @@ import {
   MAX_SINGLE_IMAGE_BASE64_CHARS,
   MAX_VISION_BATCH_IMAGES,
   adaptCompactVisionBatchResponse,
+  adaptCompactVisionBatchResponseResilient,
   buildMultimodalVisionParts,
   type AdaptedImageVisionResult,
   type ValidatedBatchImageInput,
 } from "./src/utils/visionBatchProtocol.ts";
+import {
+  extractGeminiResponseText,
+  extractItemsArrayFromParsed,
+  extractJsonPayload,
+  isTruncatedFinishReason,
+  modelSupportsTemperature,
+  normalizeServerAnalyzeObjectEntry,
+} from "./src/utils/geminiResponseParser.ts";
+import {
+  ApiKeyPool,
+  DEFAULT_PARALLEL_MODEL_LANES,
+  ParallelModelOrchestrator,
+} from "./src/utils/parallelGeminiOrchestrator.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
-const IS_PRODUCTION = process.env.NODE_ENV === "production";
+function resolveServerPort(): number {
+  const envPort = Number(process.env.PORT);
+  if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) {
+    return envPort;
+  }
+  const portFlagIdx = process.argv.indexOf("--port");
+  if (portFlagIdx >= 0 && process.argv[portFlagIdx + 1]) {
+    const cliPort = Number(process.argv[portFlagIdx + 1]);
+    if (Number.isInteger(cliPort) && cliPort > 0 && cliPort <= 65535) {
+      return cliPort;
+    }
+  }
+  return 3000;
+}
+
+const PORT = resolveServerPort();
+const DIST_DIR = path.resolve(__dirname, "dist");
+const HAS_DIST_BUILD = fs.existsSync(path.join(DIST_DIR, "index.html"));
+const IS_DEV_MODE =
+  process.env.NODE_ENV === "development" || process.env.npm_lifecycle_event === "dev";
+const IS_PRODUCTION =
+  process.env.NODE_ENV === "production" ||
+  process.env.npm_lifecycle_event === "start" ||
+  (!IS_DEV_MODE && HAS_DIST_BUILD);
 
 // Centralized multi-API-key manager & project-aware quota engine shared by Scanner & EvoGuide
 const geminiManager = new GeminiKeyManager({
@@ -68,6 +109,14 @@ const geminiManager = new GeminiKeyManager({
     }
   },
 });
+
+// Independent per-(key, model) ApiKeyPool & parallel Hydrogen || Flash lane orchestrator
+const apiKeyPool = new ApiKeyPool();
+const parallelOrchestrator = new ParallelModelOrchestrator({ keyPool: apiKeyPool });
+
+function isAnyAiKeyConfigured(): boolean {
+  return apiKeyPool.getKeyCount() > 0 || geminiManager.isConfigured();
+}
 
 const geminiSessionSecret = getGeminiSessionSigningSecret();
 
@@ -241,33 +290,133 @@ function stripDataUrlPrefix(raw: string): string {
   return match ? trimmed.slice(match[0].length) : trimmed;
 }
 
-function extractJsonObject(rawText: string): Record<string, unknown> {
-  const stripped = rawText
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/i, "")
-    .trim();
+const STRUCTURED_MAX_OUTPUT_TOKENS = 8192;
+const STRICT_CONCISE_JSON_RETRY_INSTRUCTION =
+  "STRICT RETRY: Return ONLY one complete, valid, non-truncated JSON payload matching the exact schema. Keep every text field concise (1-2 short sentences max). Do not include markdown code fences, comments, or extra prose outside the JSON.";
 
-  try {
-    const parsed = JSON.parse(stripped);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
+function createInvalidAiResponseError(diagnosticDetail: string): Error & { code: string; status: number } {
+  const err = new Error(diagnosticDetail) as Error & { code: string; status: number };
+  err.code = "INVALID_JSON";
+  err.status = 502;
+  return err;
+}
+
+type MultimodalPart = { text: string } | { inlineData: { mimeType: string; data: string } };
+
+/**
+ * Executes a structured JSON Gemini call with:
+ * - responseMimeType: "application/json" + matching responseSchema
+ * - maxOutputTokens: 8192 + low temperature (0.2 on models supporting sampling params)
+ * - Safe non-thought text extraction across multi-part responses
+ * - Resilient JSON extraction (code-fence stripping + outermost balanced {} or [])
+ * - 1 automatic server-side retry with a stricter concise-JSON instruction if
+ *   JSON.parse fails, schema validation fails, or finishReason indicates truncation (MAX_TOKENS)
+ * - Detailed server-console diagnostics on every failure
+ */
+async function executeStructuredJsonWithRetry<TValidated>(params: {
+  routeLabel: string;
+  ai: GeminiClientLike;
+  model: string;
+  supportsThinkingLow: boolean;
+  abortSignal: AbortSignal;
+  parts: readonly MultimodalPart[];
+  responseSchema: Record<string, unknown>;
+  validateAndNormalize: (parsed: Record<string, unknown> | unknown[]) => TValidated;
+}): Promise<{ response: GenerateContentResponse; data: TValidated; parseRetries: number }> {
+  const {
+    routeLabel,
+    ai,
+    model,
+    supportsThinkingLow,
+    abortSignal,
+    parts,
+    responseSchema,
+    validateAndNormalize,
+  } = params;
+
+  let lastDiagnostic = "Model returned non-JSON classification payload.";
+  let bestRecovered: { response: GenerateContentResponse; data: TValidated; parseRetries: number } | null = null;
+
+  for (let parseAttempt = 0; parseAttempt < 2; parseAttempt += 1) {
+    const isRetry = parseAttempt === 1;
+    const attemptParts: MultimodalPart[] = isRetry
+      ? [...parts, { text: STRICT_CONCISE_JSON_RETRY_INSTRUCTION }]
+      : [...parts];
+
+    const resObj = await ai.models.generateContent({
+      model,
+      contents: { parts: attemptParts },
+      config: {
+        abortSignal,
+        maxOutputTokens: STRUCTURED_MAX_OUTPUT_TOKENS,
+        ...(modelSupportsTemperature(model) ? { temperature: 0.15 } : {}),
+        ...(supportsThinkingLow ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } : {}),
+        responseMimeType: "application/json",
+        responseSchema,
+      },
+    });
+
+    const extracted = extractGeminiResponseText(resObj);
+    const truncated = isTruncatedFinishReason(extracted.finishReason);
+    const jsonResult = extractJsonPayload(extracted.text);
+
+    if (jsonResult.ok && !truncated) {
+      try {
+        const normalized = validateAndNormalize(jsonResult.value);
+        return { response: resObj, data: normalized, parseRetries: parseAttempt };
+      } catch (validationErr) {
+        const validationReason =
+          validationErr instanceof Error ? validationErr.message : String(validationErr);
+        lastDiagnostic =
+          `[${routeLabel}] Schema/normalization error on attempt ${parseAttempt + 1} ` +
+          `(model=${model}, finishReason=${extracted.finishReason ?? "unknown"}, ` +
+          `parts=${extracted.partCount}, thoughtParts=${extracted.thoughtPartCount}, ` +
+          `textParts=${extracted.textPartCount}, len=${extracted.text.length}): ${validationReason}`;
+      }
+    } else if (jsonResult.ok && truncated) {
+      // Even when finishReason=MAX_TOKENS, Stage 4 JSON repair may have recovered valid objects.
+      // Save the valid recovered result; retry once concisely, or return the recovered result rather than failing.
+      let validDespiteFlag: TValidated | null = null;
+      try {
+        validDespiteFlag = validateAndNormalize(jsonResult.value);
+      } catch {
+        validDespiteFlag = null;
+      }
+      if (validDespiteFlag !== null) {
+        bestRecovered = { response: resObj, data: validDespiteFlag, parseRetries: parseAttempt };
+        if (isRetry) {
+          return bestRecovered;
+        }
+      }
+      lastDiagnostic =
+        `[${routeLabel}] Truncated Gemini JSON response on attempt ${parseAttempt + 1} ` +
+        `(model=${model}, finishReason=${extracted.finishReason ?? "MAX_TOKENS"}, ` +
+        `parts=${extracted.partCount}, thoughtParts=${extracted.thoughtPartCount}, ` +
+        `textParts=${extracted.textPartCount}, len=${extracted.text.length}).`;
+    } else if (!jsonResult.ok) {
+      lastDiagnostic =
+        `[${routeLabel}] JSON parse failure on attempt ${parseAttempt + 1} ` +
+        `(model=${model}, finishReason=${extracted.finishReason ?? "unknown"}, ` +
+        `parts=${extracted.partCount}, thoughtParts=${extracted.thoughtPartCount}, ` +
+        `textParts=${extracted.textPartCount}, len=${jsonResult.rawLength}): ` +
+        `${jsonResult.reason} Preview="${sanitizeDiagnosticText(jsonResult.preview)}"`;
     }
-  } catch {
-    // Fallback to locating outermost JSON object braces
+
+    if (!isRetry) {
+      console.warn(`${lastDiagnostic} — retrying once with stricter concise-JSON instruction.`);
+    } else if (bestRecovered) {
+      console.warn(`${lastDiagnostic} — returning repaired valid objects from attempt 1.`);
+      return bestRecovered;
+    } else {
+      console.error(`${lastDiagnostic} — retry exhausted.`);
+    }
   }
 
-  const firstBrace = stripped.indexOf("{");
-  const lastBrace = stripped.lastIndexOf("}");
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    const candidate = stripped.slice(firstBrace, lastBrace + 1);
-    const parsed = JSON.parse(candidate);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
+  if (bestRecovered) {
+    return bestRecovered;
   }
 
-  throw new Error("Model returned non-JSON classification payload.");
+  throw createInvalidAiResponseError(lastDiagnostic);
 }
 
 function getServerSupabasePublicConfig(): {
@@ -299,15 +448,35 @@ function getServerSupabasePublicConfig(): {
   };
 }
 
-// Per-IP sliding window rate limiter with automatic stale-entry pruning
+// Tiered per-IP sliding window rate limiters with automatic stale-entry pruning
 const rateLimiter = new SlidingWindowRateLimiter({
   windowMs: 60_000,
-  maxRequests: 100,
+  maxRequests: 120,
+  maxTrackedClients: 4096,
+});
+
+const visionRateLimiter = new SlidingWindowRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 20,
+  maxTrackedClients: 4096,
+});
+
+const chatRateLimiter = new SlidingWindowRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 30,
   maxTrackedClients: 4096,
 });
 
 function checkRateLimit(ip: string): boolean {
   return rateLimiter.check(ip);
+}
+
+function checkVisionRateLimit(ip: string): boolean {
+  return visionRateLimiter.check(ip) && rateLimiter.check(ip);
+}
+
+function checkChatRateLimit(ip: string): boolean {
+  return chatRateLimiter.check(ip) && rateLimiter.check(ip);
 }
 
 const ECOGUIDE_INSTRUCTIONS = `
@@ -366,10 +535,12 @@ async function generateWithManagedFallback(params: {
   batchId?: string;
   maxTransientAttempts?: number;
 }): Promise<ExecuteWithFallbackOutcome<GenerateContentResponse>> {
+  const defaultModels =
+    params.feature === "scanner" ? [FLASH_LITE_SCAN_MODEL] : [HYDROGEN_REASONING_MODEL];
   return geminiManager.executeWithModelFallback<GenerateContentResponse>({
     feature: params.feature,
     requestType: params.requestType,
-    preferredModels: params.preferredModels ?? [INTERACTIVE_MODEL, REASONING_MODEL],
+    preferredModels: params.preferredModels ?? defaultModels,
     getTimeoutMs: params.getTimeoutMs ?? getDefaultTimeoutForModel,
     parentSignal: params.parentSignal,
     sessionId: params.sessionId,
@@ -377,7 +548,7 @@ async function generateWithManagedFallback(params: {
     batchId: params.batchId,
     maxTransientAttempts: params.maxTransientAttempts,
     runner: params.runner,
-    hasContent: (response) => (response.text ?? "").trim().length > 0,
+    hasContent: (response) => extractGeminiResponseText(response).text.length > 0,
     extractUsage: extractResponseUsage,
   });
 }
@@ -435,12 +606,20 @@ function getFriendlyApiError(
         "Gemini API access is restricted or not enabled for the configured Google Cloud project. Verify API enablement and billing settings.",
     };
   }
+  if (classified.category === "model_access_error") {
+    return {
+      status: 404,
+      code: "MODEL_ACCESS_ERROR",
+      message:
+        "The configured Gemini model is not accessible with the active API credentials. Verify model availability and API access.",
+    };
+  }
   if (classified.category === "quota_rpd") {
     return {
       status: 429,
       code: "QUOTA_EXHAUSTED",
       message:
-        "Gemini API daily quota was exceeded for this project/model. Local ONNX segmentation and YOLO detections remain active. Retry after the daily quota resets or enable higher project quota.",
+        "All configured Gemini API keys have reached their daily quota (RPD). Local ONNX segmentation and YOLO detections remain active. Retry after the daily quota resets or configure an API key from a separate Google Cloud project.",
     };
   }
   if (classified.category === "quota_rpm" || classified.category === "quota_tpm") {
@@ -522,14 +701,46 @@ async function startServer() {
   const app = express();
   // Trust the first reverse-proxy hop (e.g. Cloud Run) so req.ip reflects the real client IP for rate limiting
   app.set("trust proxy", 1);
+
+  // Baseline security headers (intentionally omit X-Frame-Options so iframe preview remains functional)
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("Permissions-Policy", "camera=(self), geolocation=(self), microphone=()");
+    next();
+  });
+
   app.use(express.json({ limit: "24mb" }));
 
+  // Serve strictly whitelisted onnxruntime-web WASM/MJS binaries same-origin at /ort/
+  // so the scanner never loads executable WASM runtime code from third-party CDNs.
+  const ortDistDir = path.resolve(__dirname, "node_modules", "onnxruntime-web", "dist");
+  app.get("/ort/:filename", (req, res) => {
+    const filename = String(req.params.filename || "");
+    if (!isSafeOrtAssetFilename(filename)) {
+      res.status(404).end();
+      return;
+    }
+    const candidatePath = path.resolve(ortDistDir, filename);
+    if (!candidatePath.startsWith(`${ortDistDir}${path.sep}`) || !fs.existsSync(candidatePath)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    res.type(filename.endsWith(".wasm") ? "application/wasm" : "application/javascript");
+    res.sendFile(candidatePath);
+  });
+
   const publicDir = path.resolve(__dirname, "public");
+  const distDirForModels = path.resolve(__dirname, "dist");
   const pickPublicModel = (candidates: readonly string[]): string | null => {
+    const searchRoots = IS_PRODUCTION ? [distDirForModels, publicDir] : [publicDir];
     for (const candidate of candidates) {
       const rel = candidate.replace(/^\/+/, "");
-      if (fs.existsSync(path.join(publicDir, rel))) {
-        return candidate;
+      for (const root of searchRoots) {
+        if (fs.existsSync(path.join(root, rel))) {
+          return candidate;
+        }
       }
     }
     return null;
@@ -546,9 +757,13 @@ async function startServer() {
 
   // Health check
   app.get("/api/health", (_req, res) => {
+    const poolDiag = apiKeyPool.getDiagnosticsSnapshot(DEFAULT_PARALLEL_MODEL_LANES);
     res.json({
       ok: true,
-      aiConfigured: geminiManager.isConfigured(),
+      aiConfigured: isAnyAiKeyConfigured(),
+      keyCount: poolDiag.keyCount,
+      modelLanes: poolDiag.modelLanes,
+      modelAvailability: geminiManager.getIndependentModelHealth(),
       localModels,
     });
   });
@@ -586,6 +801,12 @@ async function startServer() {
       activeProjectId: result.projectId,
       probeFresh: result.ok,
       checkedAt: result.checkedAt,
+      availableSlots: geminiManager.getPublicKeySlots({
+        sessionId,
+        cookieHint,
+        preferredModels: [INTERACTIVE_MODEL],
+      }),
+      modelAvailability: geminiManager.getIndependentModelHealth(),
     });
   });
 
@@ -635,6 +856,87 @@ async function startServer() {
       modelChecked: result.modelChecked,
       checkedAt: result.checkedAt,
       retryAfterMs: result.retryAfterMs,
+      availableSlots: geminiManager.getPublicKeySlots({
+        sessionId,
+        cookieHint,
+        preferredModels: [INTERACTIVE_MODEL],
+      }),
+      modelAvailability: geminiManager.getIndependentModelHealth(),
+    });
+  });
+
+  app.post("/api/gemini/select-key", (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const ip = req.ip || "unknown";
+    if (!checkRateLimit(ip)) {
+      res.status(429).json({
+        ok: false,
+        code: "RATE_LIMIT",
+        message: "Too many key switch requests. Please wait a moment.",
+      });
+      return;
+    }
+
+    if (!isAllowedSessionOriginRequest(req)) {
+      res.status(403).json({
+        ok: false,
+        code: "FORBIDDEN",
+        message: "Cross-origin key selection request rejected.",
+      });
+      return;
+    }
+
+    const rawSlot = (req.body as { slot?: unknown } | undefined)?.slot;
+    const requestedSlot = typeof rawSlot === "number" ? rawSlot : Number(rawSlot);
+    if (!Number.isInteger(requestedSlot) || requestedSlot < 1 || requestedSlot > 5) {
+      res.status(400).json({
+        ok: false,
+        code: "INVALID_SLOT",
+        message: "Please choose a valid API key slot.",
+      });
+      return;
+    }
+
+    const { sessionId, cookieHint } = resolveGeminiSession(req);
+    const result = geminiManager.selectKeySlotManually({
+      sessionId,
+      slot: requestedSlot,
+      cookieHint,
+      preferredModels: [INTERACTIVE_MODEL],
+    });
+
+    if (!result.ok) {
+      const httpStatus =
+        result.code === "SLOT_NOT_FOUND"
+          ? 404
+          : result.code === "SLOT_UNAVAILABLE" || result.code === "SLOT_QUOTA_PAUSED"
+            ? 409
+            : 400;
+      res.status(httpStatus).json({
+        ok: false,
+        status: result.status,
+        code: result.code,
+        message: result.message,
+        activeSlot: result.slot,
+        checkedAt: result.checkedAt,
+        availableSlots: result.availableSlots,
+      });
+      return;
+    }
+
+    commitGeminiSessionCookie(req, res, sessionId, {
+      slot: result.slot,
+      fingerprint: result.fingerprint,
+      projectId: result.projectId,
+    });
+
+    res.json({
+      ok: true,
+      status: result.status,
+      message: result.message,
+      activeSlot: result.slot,
+      checkedAt: result.checkedAt,
+      availableSlots: result.availableSlots,
     });
   });
 
@@ -768,13 +1070,17 @@ async function startServer() {
   // 1. AI WASTE CLASSIFICATION ENDPOINT (Gemini Vision)
   // ============================================================
   app.post("/api/classify", async (req, res) => {
+    if (!isAllowedSessionOriginRequest(req)) {
+      res.status(403).json({ code: "FORBIDDEN_ORIGIN", error: "Origin not permitted." });
+      return;
+    }
     const ip = req.ip || "unknown";
-    if (!checkRateLimit(ip)) {
+    if (!checkVisionRateLimit(ip)) {
       res.status(429).json({ error: "Too many requests. Please wait a moment before scanning again." });
       return;
     }
 
-    if (!geminiManager.isConfigured()) {
+    if (!isAnyAiKeyConfigured()) {
       res.status(503).json({
         error: "EVO vision engine is not configured. Please add a Gemini API key in Settings > Secrets.",
       });
@@ -782,24 +1088,24 @@ async function startServer() {
     }
 
     const body = req.body as { imageBase64?: unknown; mimeType?: unknown; language?: unknown };
-    const imageBase64 =
+    const rawImageBase64 =
       typeof body?.imageBase64 === "string" ? stripDataUrlPrefix(body.imageBase64) : "";
-    const mimeType =
+    const rawMimeType =
       typeof body?.mimeType === "string" ? normalizeMimeType(body.mimeType) : "image/jpeg";
     const language = body?.language === "bn" ? "Bengali (Bangla)" : "English";
 
-    if (!imageBase64 || imageBase64.length < 32) {
-      res.status(400).json({ error: "Please provide a valid waste image to classify." });
+    const validatedImg = validateBase64ImagePayload(
+      rawImageBase64,
+      rawMimeType,
+      15 * 1024 * 1024
+    );
+    if (!validatedImg.ok) {
+      const status = validatedImg.code === "PAYLOAD_TOO_LARGE" ? 413 : 400;
+      res.status(status).json({ code: validatedImg.code, error: validatedImg.error });
       return;
     }
-    if (!ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
-      res.status(400).json({ error: "Unsupported image format. Please use JPG, PNG, or WEBP." });
-      return;
-    }
-    if (imageBase64.length > 15 * 1024 * 1024) {
-      res.status(400).json({ error: "Image is too large. Please upload an image under 10 MB." });
-      return;
-    }
+    const imageBase64 = validatedImg.normalizedBase64;
+    const mimeType = validatedImg.detectedMimeType;
 
     const prompt = `
 You are an expert multi-object computer vision waste detection, instance segmentation, and material classification system.
@@ -945,49 +1251,77 @@ MATERIAL & CLASSIFICATION HONESTY:
     };
     res.on("close", onResClose);
 
+    const classifyParts: MultimodalPart[] = [
+      {
+        inlineData: {
+          mimeType,
+          data: imageBase64,
+        },
+      },
+      { text: prompt },
+    ];
+
     const { sessionId, cookieHint, hadCookie } = resolveGeminiSession(req);
     try {
-      const outcome = await generateWithManagedFallback({
-        feature: "scanner",
-        requestType: "classify",
-        preferredModels: [INTERACTIVE_MODEL, REASONING_MODEL],
+      const winner = await parallelOrchestrator.executeParallelLanes<{
+        response: GenerateContentResponse;
+        data: Record<string, unknown>;
+        parseRetries: number;
+      }>({
+        routeLabel: "CLASSIFY",
+        lanes: DEFAULT_PARALLEL_MODEL_LANES,
+        preferredSlot: cookieHint?.slot ?? null,
         parentSignal: abortController.signal,
-        sessionId,
-        cookieHint,
-        runner: ({ ai, model, supportsThinkingLow, abortSignal }) =>
-          ai.models.generateContent({
+        describeResult: (r) => {
+          const objs = Array.isArray((r.data as { objects?: unknown[] }).objects)
+            ? (r.data as { objects: unknown[] }).objects.length
+            : 0;
+          return `${objs} classified object(s)`;
+        },
+        runner: async ({ ai, model, abortSignal }) => {
+          const structured = await executeStructuredJsonWithRetry({
+            routeLabel: "/api/classify",
+            ai,
             model,
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType,
-                    data: imageBase64,
-                  },
-                },
-                { text: prompt },
-              ],
+            supportsThinkingLow: model === REASONING_MODEL,
+            abortSignal,
+            parts: classifyParts,
+            responseSchema,
+            validateAndNormalize: (parsed) => {
+              if (Array.isArray(parsed)) {
+                return { sceneSummary: "", noWasteDetected: parsed.length === 0, objects: parsed };
+              }
+              const items = extractItemsArrayFromParsed(parsed, [
+                "objects",
+                "items",
+                "detections",
+                "results",
+                "o",
+              ]);
+              return {
+                ...parsed,
+                objects: items ?? [],
+              };
             },
-            config: {
-              abortSignal,
-              ...(supportsThinkingLow ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
-              responseMimeType: "application/json",
-              responseSchema,
-            },
-          }),
+          });
+          return structured;
+        },
       });
 
-      if (!hadCookie || outcome.slotSwitched || cookieHint?.slot !== outcome.slot) {
+      if (!hadCookie || cookieHint?.slot !== winner.slot) {
         commitGeminiSessionCookie(req, res, sessionId, {
-          slot: outcome.slot,
-          fingerprint: outcome.fingerprint,
-          projectId: outcome.projectId,
+          slot: winner.slot,
+          fingerprint: winner.keyLabel,
+          projectId: null,
         });
       }
 
-      const rawText = (outcome.result.text ?? "").trim();
-      const parsed = extractJsonObject(rawText);
-      res.json({ success: true, result: parsed });
+      res.json({
+        success: true,
+        modelUsed: winner.model,
+        activeSlot: winner.slot,
+        result: winner.data.data ?? { objects: [] },
+      });
     } catch (error) {
       if (abortController.signal.aborted || res.writableEnded) return;
       const friendly = getFriendlyApiError(
@@ -1004,16 +1338,20 @@ MATERIAL & CLASSIFICATION HONESTY:
   // ============================================================
   // 1B. LOCAL ONNX SEGMENTED REGIONS -> INDIVIDUAL GEMINI ANALYSIS
   // ============================================================
-  app.post("/api/analyze-objects", async (req, res) => {
+  const handleAnalyzeObjects = async (req: express.Request, res: express.Response) => {
+    if (!isAllowedSessionOriginRequest(req)) {
+      res.status(403).json({ code: "FORBIDDEN_ORIGIN", error: "Origin not permitted." });
+      return;
+    }
     const ip = req.ip || "unknown";
-    if (!checkRateLimit(ip)) {
+    if (!checkVisionRateLimit(ip)) {
       res.status(429).json({
         error: "Too many analysis requests. Please wait a moment and try again.",
       });
       return;
     }
 
-    if (!geminiManager.isConfigured()) {
+    if (!isAnyAiKeyConfigured()) {
       res.status(503).json({
         error:
           "Gemini waste analysis engine is not configured. Please check your Gemini API key in Settings > Secrets.",
@@ -1079,9 +1417,10 @@ MATERIAL & CLASSIFICATION HONESTY:
           typeof rec.cropMimeType === "string"
             ? normalizeMimeType(rec.cropMimeType)
             : "image/jpeg";
-        if (cleanedCrop.length <= 2 * 1024 * 1024 && ALLOWED_IMAGE_MIME_TYPES.has(rawMime)) {
-          cropBase64 = cleanedCrop;
-          cropMimeType = rawMime;
+        const cropCheck = validateBase64ImagePayload(cleanedCrop, rawMime, 2 * 1024 * 1024);
+        if (cropCheck.ok) {
+          cropBase64 = cropCheck.normalizedBase64;
+          cropMimeType = cropCheck.detectedMimeType;
         }
       }
 
@@ -1100,10 +1439,7 @@ MATERIAL & CLASSIFICATION HONESTY:
       return;
     }
 
-    const parts: Array<
-      | { text: string }
-      | { inlineData: { mimeType: string; data: string } }
-    > = [];
+    const parts: MultimodalPart[] = [];
 
     // Optional resized full-image context
     if (typeof body?.imageContextBase64 === "string" && body.imageContextBase64.length >= 32) {
@@ -1112,12 +1448,13 @@ MATERIAL & CLASSIFICATION HONESTY:
         typeof body?.imageContextMimeType === "string"
           ? normalizeMimeType(body.imageContextMimeType)
           : "image/jpeg";
-      if (cleanedCtx.length <= 4 * 1024 * 1024 && ALLOWED_IMAGE_MIME_TYPES.has(ctxMime)) {
+      const ctxCheck = validateBase64ImagePayload(cleanedCtx, ctxMime, 4 * 1024 * 1024);
+      if (ctxCheck.ok) {
         parts.push({
           text: "Full scene image (for spatial context only — DO NOT invent new regions):",
         });
         parts.push({
-          inlineData: { mimeType: ctxMime, data: cleanedCtx },
+          inlineData: { mimeType: ctxCheck.detectedMimeType, data: ctxCheck.normalizedBase64 },
         });
       }
     }
@@ -1140,60 +1477,33 @@ MATERIAL & CLASSIFICATION HONESTY:
 You are an expert waste-management, material-science, and sustainability analyst inside EVO.
 
 CRITICAL ARCHITECTURE & MATERIAL-FIRST RULES:
-- A local in-browser ONNX semantic segmentation model (dswd_model.onnx) has ALREADY segmented EXACTLY ${validatedObjects.length} candidate waste region(s):
+- A local detector/segmentation model has ALREADY proposed EXACTLY ${validatedObjects.length} candidate waste region(s):
 ${validatedObjects
   .map(
     (o) =>
-      `  • ${o.objectId}: local segmentation class="${o.detectedClass}" (${Math.round(
+      `  • ${o.objectId}: local class="${o.detectedClass}" (${Math.round(
         o.confidence * 100
-      )}% mean confidence)`
+      )}% confidence, box=[${o.box2d.join(",")}])`
   )
   .join("\n")}
 - DO NOT invent additional objects, DO NOT merge regions, and DO NOT omit any region.
 - Return EXACTLY ${validatedObjects.length} analysis entries in the "analyses" array, matching every "objectId" above one-to-one.
-- ALWAYS inspect each region's CROPPED IMAGE PIXELS FIRST (surface sheen, wall thickness, handles, rims, corrugation, stitching, labels, natural texture) to determine the REAL object name and ACTUAL MATERIAL.
-- Use the full scene image ONLY as spatial scale/lighting context.
-- HONEST UNCERTAINTY RULE: If the actual material cannot be determined confidently from the pixels (blurry, dark, occluded, or ambiguous surface), set "isUncertain": true, set "materialType": "Material identification uncertain.", and explain why in "uncertaintyNote". NEVER present guesses as verified facts.
+- ALWAYS inspect each region's pixels first to determine the real object name and actual material.
+- HONEST UNCERTAINTY RULE: If the actual material cannot be determined confidently from the pixels, set "isUncertain": true, set "materialType": "Material identification uncertain.", and explain briefly in "uncertaintyNote".
+- BREVITY RULE (CRITICAL): Keep EVERY text field in sections A–F concise (1–2 short sentences max) so multi-object responses (5+ items) always fit cleanly in valid JSON without truncation.
 
-EXACT 8 WASTE CATEGORIES (use ONLY one of these exact strings for "dashboardCategory"):
-1. Plastic
-2. Paper
-3. Cardboard
-4. Metal
-5. Glass
-6. Organic
-7. Textile
-8. Others
+EXACT 8 WASTE CATEGORIES (use ONLY one of these exact English strings for "dashboardCategory"):
+Cardboard, Metal, Plastic, Paper, Organic, Glass, Textile, Other
 
-FOR EACH OBJECT, PROVIDE ALL SIX SECTIONS CLEARLY FOR ORDINARY USERS:
-A. Object identification:
-   - "refinedTitle": accurate object name based on the actual cropped image (e.g., "Plastic Utility Bucket", "Clear PET Water Bottle", "Yellow Banana Peel", "Clear Glass Jam Jar") — correct COCO mislabels like "cup" when the crop clearly shows a bucket!
-   - "materialType": likely material (e.g., "HDPE #2 Rigid Plastic", "Galvanised Steel / Metal", "Organic Fruit Peel", "Soda-Lime Glass") OR exactly "Material identification uncertain." if uncertain.
-   - "materialDetails": brief explanation of the visual cues used and material confidence/uncertainty.
-   - "uncertaintyNote": explain any visual uncertainty, low confidence, COCO label mismatch, or mixed materials (empty string "" only when completely clear).
-B. Waste classification:
-   - "dashboardCategory": strictly one of: "Plastic", "Paper", "Cardboard", "Metal", "Glass", "Organic", "Textile", or "Others".
-   - "wasteClassification": stream status such as "Recyclable", "Biodegradable", "Reusable", "Non-recyclable", "Hazardous", "Electronic waste", or "Uncertain".
-   - "isUncertain": boolean true if material or category is uncertain or confidence is low.
-C. Disposal instructions:
-   - "disposalInstructions": clear, responsible disposal instructions noting that local municipal recycling rules may differ.
-   - "preparationSteps": 2 to 4 concrete preparation steps (empty, clean/rinse, separate lids/handles, flatten, etc.).
-D. Recycling possibilities:
-   - "canBeRecycled": concise recyclability status (e.g., "Yes — Widely Recyclable (check local rules)", "Conditionally Recyclable", "Compostable", "No", "Uncertain").
-   - "howToRecycle": how the material can be processed locally, noting municipal facility variations.
-   - "specialCollectionRequired": boolean (true for e-waste, batteries, bulky rigid plastics, hazardous items, etc.).
-   - "specialCollectionNote": special drop-off guidance if required, else "".
-   - "canBeReused": boolean.
-   - "reuseGuidance": practical, safe reuse possibility if reusable, else "".
-E. Environmental impact (NO unsupported statistics or fabricated numbers!):
-   - "environmentalImpact": realistic potential environmental consequences of improper disposal.
-   - "whyDisposalMatters": why responsible sorting/disposal matters for this material.
-   - "howRecyclingHelps": benefits of responsible recycling, composting, or reuse.
-F. Practical recommendations:
-   - "practicalRecommendations": 2 to 3 simple, realistic actions the user can take right now.
-   - "hazardousWarning": safety warning if sharp, broken, chemical, battery, or electronic; otherwise "".
+FOR EACH OBJECT, PROVIDE CONCISE SECTIONS A–F:
+A. Object identification: "refinedTitle", "materialType", "materialDetails" (1 sentence), "uncertaintyNote" ("" if clear).
+B. Waste classification: "dashboardCategory" (exact 8 categories above), "wasteClassification", "isUncertain".
+C. Disposal instructions: "disposalInstructions" (1–2 sentences), "preparationSteps" (2–3 short steps).
+D. Recycling possibilities: "canBeRecycled" (short phrase), "howToRecycle" (1–2 sentences), "specialCollectionRequired", "specialCollectionNote" ("" if none), "canBeReused", "reuseGuidance" (1 sentence or "").
+E. Environmental impact (no fabricated statistics): "environmentalImpact" (1 sentence), "whyDisposalMatters" (1 sentence), "howRecyclingHelps" (1 sentence).
+F. Practical recommendations: "practicalRecommendations" (2–3 short actions), "hazardousWarning" ("" if safe).
 
-Write all human-readable fields in ${language}, while keeping "objectId" exact and "dashboardCategory" strictly in English from the 8 categories above.
+Write human-readable fields in ${language}; keep "objectId" exact and "dashboardCategory" strictly English. Return valid JSON only.
 `;
 
     parts.push({ text: analysisPrompt });
@@ -1212,7 +1522,10 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
               materialDetails: { type: Type.STRING },
               uncertaintyNote: { type: Type.STRING },
               wasteClassification: { type: Type.STRING },
-              dashboardCategory: { type: Type.STRING },
+              dashboardCategory: {
+                type: Type.STRING,
+                enum: [...ALLOWED_CATEGORIES],
+              },
               isUncertain: { type: Type.BOOLEAN },
               disposalInstructions: { type: Type.STRING },
               preparationSteps: {
@@ -1234,28 +1547,14 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
               },
               hazardousWarning: { type: Type.STRING },
             },
+            // Only core identity/classification fields are strictly required; optional A–F fields
+            // are normalized with safe fallbacks so minor omissions never break multi-object scenes.
             required: [
               "objectId",
               "refinedTitle",
               "materialType",
-              "materialDetails",
-              "uncertaintyNote",
-              "wasteClassification",
               "dashboardCategory",
-              "isUncertain",
               "disposalInstructions",
-              "preparationSteps",
-              "canBeRecycled",
-              "howToRecycle",
-              "specialCollectionRequired",
-              "specialCollectionNote",
-              "canBeReused",
-              "reuseGuidance",
-              "environmentalImpact",
-              "whyDisposalMatters",
-              "howRecyclingHelps",
-              "practicalRecommendations",
-              "hazardousWarning",
             ],
           },
         },
@@ -1271,41 +1570,76 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
 
     const { sessionId, cookieHint, hadCookie } = resolveGeminiSession(req);
     try {
-      const outcome = await generateWithManagedFallback({
-        feature: "scanner",
-        requestType: "analyze_objects",
-        preferredModels: [INTERACTIVE_MODEL, REASONING_MODEL],
+      const winner = await parallelOrchestrator.executeParallelLanes<{
+        response: GenerateContentResponse;
+        data: ReturnType<typeof normalizeServerAnalyzeObjectEntry>[];
+        parseRetries: number;
+      }>({
+        routeLabel: "ANALYZE-OBJECTS",
+        lanes: DEFAULT_PARALLEL_MODEL_LANES,
+        preferredSlot: cookieHint?.slot ?? null,
         parentSignal: abortController.signal,
-        sessionId,
-        cookieHint,
-        runner: ({ ai, model, supportsThinkingLow, abortSignal }) =>
-          ai.models.generateContent({
+        describeResult: (r) => `${r.data.length} analyzed object(s)`,
+        runner: async ({ ai, model, abortSignal }) => {
+          return executeStructuredJsonWithRetry({
+            routeLabel: req.path || "/api/analyze-objects",
+            ai,
             model,
-            contents: { parts },
-            config: {
-              abortSignal,
-              ...(supportsThinkingLow
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                : {}),
-              responseMimeType: "application/json",
-              responseSchema,
+            supportsThinkingLow: model === REASONING_MODEL,
+            abortSignal,
+            parts,
+            responseSchema,
+            validateAndNormalize: (parsed) => {
+              const rawList = extractItemsArrayFromParsed(parsed, [
+                "analyses",
+                "items",
+                "objects",
+                "detections",
+                "results",
+                "o",
+              ]);
+              if (!rawList || rawList.length === 0) {
+                throw new Error("Gemini returned an empty or missing analyses array.");
+              }
+
+              // Map entries by exact/case-insensitive objectId first, falling back positionally
+              const byId = new Map<string, unknown>();
+              for (const entry of rawList) {
+                if (!entry || typeof entry !== "object") continue;
+                const rec = entry as Record<string, unknown>;
+                const idRaw = rec.objectId ?? rec.object_id ?? rec.id ?? rec.proposalId;
+                if (typeof idRaw === "string" && idRaw.trim()) {
+                  byId.set(idRaw.trim().toUpperCase(), entry);
+                }
+              }
+
+              return validatedObjects.map((vo, idx) => {
+                const matched =
+                  byId.get(vo.objectId.toUpperCase()) ??
+                  rawList[idx] ??
+                  rawList[0];
+                return normalizeServerAnalyzeObjectEntry(
+                  matched,
+                  vo.objectId,
+                  vo.detectedClass
+                );
+              });
             },
-          }),
+          });
+        },
       });
 
-      if (!hadCookie || outcome.slotSwitched || cookieHint?.slot !== outcome.slot) {
+      const normalizedAnalyses = winner.data.data;
+
+      if (!hadCookie || cookieHint?.slot !== winner.slot) {
         commitGeminiSessionCookie(req, res, sessionId, {
-          slot: outcome.slot,
-          fingerprint: outcome.fingerprint,
-          projectId: outcome.projectId,
+          slot: winner.slot,
+          fingerprint: winner.keyLabel,
+          projectId: null,
         });
       }
 
-      const rawText = (outcome.result.text ?? "").trim();
-      const parsed = extractJsonObject(rawText);
-      const rawAnalyses = Array.isArray(parsed.analyses) ? parsed.analyses : [];
-
-      if (rawAnalyses.length === 0) {
+      if (normalizedAnalyses.length === 0) {
         res.status(502).json({
           code: "EMPTY_ANALYSIS",
           error:
@@ -1314,26 +1648,37 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
         return;
       }
 
-      res.json({ success: true, analyses: rawAnalyses });
+      res.json({
+        success: true,
+        modelUsed: winner.model,
+        activeSlot: winner.slot,
+        analyses: normalizedAnalyses,
+      });
     } catch (error) {
       if (abortController.signal.aborted || res.writableEnded) return;
       const friendly = getFriendlyApiError(
         error,
         "Detailed Gemini waste analysis is temporarily unavailable. Your local ONNX segmentation mask is preserved."
       );
-      logUpstreamError("/api/analyze-objects", error, friendly.status, friendly.code);
+      logUpstreamError(req.path || "/api/analyze-objects", error, friendly.status, friendly.code);
       res.status(friendly.status).json({ code: friendly.code, error: friendly.message });
     } finally {
       res.off("close", onResClose);
     }
-  });
+  };
+
+  app.post("/api/analyze-objects", handleAnalyzeObjects);
 
   // ============================================================
   // 1C. MULTI-MODAL GEMINI VISION SCAN (1..6 Grouped Images in ONE Request)
   // ============================================================
-  app.post("/api/vision-scan", async (req, res) => {
+  const handleVisionScan = async (req: express.Request, res: express.Response) => {
+    if (!isAllowedSessionOriginRequest(req)) {
+      res.status(403).json({ code: "FORBIDDEN_ORIGIN", error: "Origin not permitted." });
+      return;
+    }
     const ip = req.ip || "unknown";
-    if (!checkRateLimit(ip)) {
+    if (!checkVisionRateLimit(ip)) {
       res.status(429).json({
         code: "RATE_LIMIT",
         error: "Too many analysis requests. Please wait a moment before retrying.",
@@ -1341,7 +1686,7 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
       return;
     }
 
-    if (!geminiManager.isConfigured()) {
+    if (!isAnyAiKeyConfigured()) {
       res.status(503).json({
         code: "AUTH_ERROR",
         error:
@@ -1404,33 +1749,25 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
         }
         seenIds.add(rawId);
 
-        const imageBase64 =
+        const rawImageBase64 =
           typeof rec.imageBase64 === "string" ? stripDataUrlPrefix(rec.imageBase64) : "";
-        const mimeType =
+        const rawMimeType =
           typeof rec.mimeType === "string" ? normalizeMimeType(rec.mimeType) : "image/jpeg";
 
-        if (!imageBase64 || imageBase64.length < 32) {
-          res.status(400).json({
-            code: "INVALID_IMAGE",
-            error: `Image "${rawId}" does not contain valid compressed image data.`,
+        const imgCheck = validateBase64ImagePayload(
+          rawImageBase64,
+          rawMimeType,
+          MAX_SINGLE_IMAGE_BASE64_CHARS
+        );
+        if (!imgCheck.ok) {
+          const status = imgCheck.code === "PAYLOAD_TOO_LARGE" ? 413 : 400;
+          res.status(status).json({
+            code: imgCheck.code,
+            error: `Image "${rawId}": ${imgCheck.error}`,
           });
           return;
         }
-        if (!ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
-          res.status(400).json({
-            code: "UNSUPPORTED_FORMAT",
-            error: `Image "${rawId}" uses an unsupported format. Please use JPG, PNG, or WEBP.`,
-          });
-          return;
-        }
-        if (imageBase64.length > MAX_SINGLE_IMAGE_BASE64_CHARS) {
-          res.status(413).json({
-            code: "PAYLOAD_TOO_LARGE",
-            error: `Image "${rawId}" exceeded the single-image upload limit.`,
-          });
-          return;
-        }
-        totalBase64Bytes += imageBase64.length;
+        totalBase64Bytes += imgCheck.normalizedBase64.length;
         if (totalBase64Bytes > MAX_BATCH_TOTAL_BASE64_CHARS) {
           res.status(413).json({
             code: "PAYLOAD_TOO_LARGE",
@@ -1441,43 +1778,35 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
 
         validatedImages.push({
           image_id: rawId,
-          imageBase64,
-          mimeType,
+          imageBase64: imgCheck.normalizedBase64,
+          mimeType: imgCheck.detectedMimeType,
         });
       }
     } else {
-      const imageBase64 =
+      const rawImageBase64 =
         typeof body?.imageBase64 === "string" ? stripDataUrlPrefix(body.imageBase64) : "";
-      const mimeType =
+      const rawMimeType =
         typeof body?.mimeType === "string" ? normalizeMimeType(body.mimeType) : "image/jpeg";
 
-      if (!imageBase64 || imageBase64.length < 32) {
-        res.status(400).json({
-          code: "INVALID_IMAGE",
-          error: "Please provide a valid compressed image for Gemini Vision analysis.",
-        });
-        return;
-      }
-      if (!ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
-        res.status(400).json({
-          code: "UNSUPPORTED_FORMAT",
-          error: "Unsupported image format. Please use JPG, PNG, or WEBP.",
-        });
-        return;
-      }
-      if (imageBase64.length > MAX_SINGLE_IMAGE_BASE64_CHARS) {
-        res.status(413).json({
-          code: "PAYLOAD_TOO_LARGE",
-          error: "Compressed image exceeded the upload limit. Please try a smaller photo.",
+      const imgCheck = validateBase64ImagePayload(
+        rawImageBase64,
+        rawMimeType,
+        MAX_SINGLE_IMAGE_BASE64_CHARS
+      );
+      if (!imgCheck.ok) {
+        const status = imgCheck.code === "PAYLOAD_TOO_LARGE" ? 413 : 400;
+        res.status(status).json({
+          code: imgCheck.code,
+          error: imgCheck.error,
         });
         return;
       }
 
-      totalBase64Bytes = imageBase64.length;
+      totalBase64Bytes = imgCheck.normalizedBase64.length;
       validatedImages.push({
         image_id: "img_1",
-        imageBase64,
-        mimeType,
+        imageBase64: imgCheck.normalizedBase64,
+        mimeType: imgCheck.detectedMimeType,
       });
     }
 
@@ -1509,13 +1838,16 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
       const serverTotalMs = Number(
         (Number(process.hrtime.bigint() - reqStartNs) / 1e6).toFixed(2)
       );
+      const cachedActiveSlot = geminiManager.getSanitizedStatus().activeSlot;
       res.json({
         ...cachedVision,
+        activeSlot: cachedActiveSlot,
         _perf: {
           serverTotalMs,
           geminiApiMs: 0,
           cacheHit: true,
           modelUsed: cachedVision.modelUsed,
+          activeSlot: cachedActiveSlot,
           imageCount: validatedImages.length,
           payloadBytes: totalBase64Bytes,
           attempts: 0,
@@ -1531,78 +1863,82 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
     res.on("close", onResClose);
 
     const { sessionId, cookieHint, hadCookie } = resolveGeminiSession(req);
-    const batchId = extractSafeBatchId(req);
+    void extractSafeBatchId(req);
 
     try {
-      let adaptedResults: AdaptedImageVisionResult[] | null = null;
       const geminiStartNs = process.hrtime.bigint();
-      const outcome = await generateWithManagedFallback({
-        feature: "scanner",
-        requestType: "vision_scan",
-        // Strictly ONE synchronous call on INTERACTIVE_MODEL (gemini-3.1-flash-lite):
-        // zero automatic per-image retries and zero silent model fallbacks.
-        preferredModels: [INTERACTIVE_MODEL],
-        maxTransientAttempts: 1,
-        getTimeoutMs: () => (isMultiImage ? 60_000 : 30_000),
+      const winner = await parallelOrchestrator.executeParallelLanes<{
+        response: GenerateContentResponse;
+        data: {
+          results: AdaptedImageVisionResult[];
+          missingImageIds: string[];
+          partial: boolean;
+        };
+        parseRetries: number;
+      }>({
+        routeLabel: "ANALYZE",
+        lanes: DEFAULT_PARALLEL_MODEL_LANES,
+        preferredSlot: cookieHint?.slot ?? null,
         parentSignal: abortController.signal,
-        sessionId,
-        cookieHint,
-        batchId,
-        runner: async ({ ai, model, supportsThinkingLow, abortSignal }) => {
-          const resObj = await ai.models.generateContent({
+        getTimeoutMs: () => (isMultiImage ? 60_000 : 30_000),
+        describeResult: (r) => {
+          const totalClassified = r.data.results.reduce(
+            (acc, img) => acc + img.objects.length,
+            0
+          );
+          return `${totalClassified} classified object${totalClassified === 1 ? "" : "s"}`;
+        },
+        runner: async ({ ai, model, abortSignal }) => {
+          return executeStructuredJsonWithRetry({
+            routeLabel: req.path || "/api/vision-scan",
+            ai,
             model,
-            contents: {
-              parts: multimodalParts,
-            },
-            config: {
-              abortSignal,
-              ...(supportsThinkingLow
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                : {}),
-              responseMimeType: "application/json",
-              responseSchema: visionResponseSchema,
-            },
+            supportsThinkingLow: model === REASONING_MODEL,
+            abortSignal,
+            parts: multimodalParts,
+            responseSchema: visionResponseSchema,
+            validateAndNormalize: (candidate) =>
+              isMultiImage
+                ? adaptCompactVisionBatchResponseResilient({
+                    parsed: candidate,
+                    expectedImageIds,
+                  })
+                : {
+                    results: adaptCompactVisionBatchResponse({
+                      parsed: candidate,
+                      expectedImageIds,
+                    }),
+                    missingImageIds: [],
+                    partial: false,
+                  },
           });
-
-          const rawText = (resObj.text ?? "").trim();
-          const candidate = extractJsonObject(rawText);
-          adaptedResults = adaptCompactVisionBatchResponse({
-            parsed: candidate,
-            expectedImageIds,
-          });
-          return resObj;
         },
       });
 
-      if (!batchId && (!hadCookie || outcome.slotSwitched || cookieHint?.slot !== outcome.slot)) {
+      if (!hadCookie || cookieHint?.slot !== winner.slot) {
         commitGeminiSessionCookie(req, res, sessionId, {
-          slot: outcome.slot,
-          fingerprint: outcome.fingerprint,
-          projectId: outcome.projectId,
+          slot: winner.slot,
+          fingerprint: winner.keyLabel,
+          projectId: null,
         });
       }
 
-      const response = outcome.result;
-      const modelUsed = outcome.model;
-      const attempts = outcome.attempts;
-      const activeSlotUsed = outcome.slot;
+      const response = winner.data.response;
+      const adaptedResults = winner.data.data.results;
+      const missingImageIds = winner.data.data.missingImageIds;
+      const modelUsed = winner.model;
+      const attempts = winner.attempts;
+      const activeSlotUsed = winner.slot;
       const geminiApiMs = Number(
         (Number(process.hrtime.bigint() - geminiStartNs) / 1e6).toFixed(2)
       );
 
-      if (!adaptedResults) {
-        const fallbackParsed = extractJsonObject((response.text ?? "").trim());
-        adaptedResults = adaptCompactVisionBatchResponse({
-          parsed: fallbackParsed,
-          expectedImageIds,
-        });
-      }
-
+      const isPartialBatch = missingImageIds.length > 0;
       const responsePayload: CachedVisionScan["payload"] = {
         success: true,
         modelUsed,
         image_results: adaptedResults,
-        ...(adaptedResults.length === 1
+        ...(adaptedResults.length === 1 && !isMultiImage
           ? {
               objects: adaptedResults[0].objects,
               category_counts: adaptedResults[0].category_counts,
@@ -1610,7 +1946,8 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
           : {}),
       };
 
-      if (!bypassCache) {
+      // Only cache complete, non-partial scans
+      if (!bypassCache && !isPartialBatch) {
         setCachedVisionScan(visionCacheKey, responsePayload);
       }
 
@@ -1627,6 +1964,15 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
 
       res.json({
         ...responsePayload,
+        ...(isPartialBatch
+          ? {
+              partial_batch: true,
+              missing_image_ids: missingImageIds,
+            }
+          : {}),
+        activeSlot: activeSlotUsed,
+        laneUsed: winner.laneName,
+        modelAvailability: geminiManager.getIndependentModelHealth(),
         _perf: {
           serverTotalMs,
           geminiApiMs,
@@ -1646,26 +1992,47 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
       if (abortController.signal.aborted || res.writableEnded) return;
       const friendly = getFriendlyApiError(
         error,
-        "Gemini Vision is temporarily unavailable. Local YOLO bounding boxes and Sobel edges remain active."
+        "AI classification temporarily unavailable. Showing locally detected results."
       );
-      logUpstreamError("/api/vision-scan", error, friendly.status, friendly.code);
-      res.status(friendly.status).json({ code: friendly.code, error: friendly.message });
+      logUpstreamError(req.path || "/api/vision-scan", error, friendly.status, friendly.code);
+      res.status(friendly.status).json({
+        code: friendly.code,
+        error: friendly.message,
+        modelAvailability: geminiManager.getIndependentModelHealth(),
+      });
     } finally {
       res.off("close", onResClose);
     }
+  };
+
+  app.post("/api/vision-scan", handleVisionScan);
+
+  // Unified /api/analyze endpoint supporting both region-by-region YOLO proposal analysis
+  // (`objects` array) and single/grouped vision scans (`imageBase64` / `images`).
+  app.post("/api/analyze", async (req, res) => {
+    const body = (req.body ?? {}) as { objects?: unknown };
+    if (Array.isArray(body.objects) && body.objects.length > 0) {
+      await handleAnalyzeObjects(req, res);
+      return;
+    }
+    await handleVisionScan(req, res);
   });
 
   // ============================================================
   // 2. ECOGUIDE AI CHAT ENDPOINT
   // ============================================================
   app.post("/api/chat", async (req, res) => {
+    if (!isAllowedSessionOriginRequest(req)) {
+      res.status(403).json({ code: "FORBIDDEN_ORIGIN", error: "Origin not permitted." });
+      return;
+    }
     const ip = req.ip || "unknown";
-    if (!checkRateLimit(ip)) {
+    if (!checkChatRateLimit(ip)) {
       res.status(429).json({ error: "Too many requests. Please wait a moment." });
       return;
     }
 
-    if (!geminiManager.isConfigured()) {
+    if (!isAnyAiKeyConfigured()) {
       res.status(503).json({
         error: "EvoGuide AI is not configured yet. Please check the Gemini API key in Settings > Secrets.",
       });
@@ -1708,23 +2075,265 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
 
     const { sessionId, cookieHint, hadCookie } = resolveGeminiSession(req);
     try {
-      const outcome = await generateWithManagedFallback({
-        feature: "evoguide",
-        requestType: "evoguide_chat",
-        preferredModels: [INTERACTIVE_MODEL, REASONING_MODEL],
+      const winner = await parallelOrchestrator.executeParallelLanes<string>({
+        routeLabel: "CHAT",
+        lanes: DEFAULT_PARALLEL_MODEL_LANES,
+        preferredSlot: cookieHint?.slot ?? null,
         parentSignal: abortController.signal,
-        sessionId,
-        cookieHint,
-        runner: ({ ai, model, supportsThinkingLow, abortSignal }) =>
-          ai.models.generateContent({
+        describeResult: (ans) => `${ans.length} chars`,
+        runner: async ({ ai, model, abortSignal }) => {
+          const response = await ai.models.generateContent({
             model,
             contents,
             config: {
               abortSignal,
               systemInstruction: ECOGUIDE_INSTRUCTIONS,
+              ...(model === REASONING_MODEL
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
+            },
+          });
+          const extracted = extractGeminiResponseText(response);
+          const text = (extracted.text || response.text || "").trim();
+          if (!text) {
+            throw new Error(`Empty chat response from ${model}`);
+          }
+          return text;
+        },
+      });
+
+      if (!hadCookie || cookieHint?.slot !== winner.slot) {
+        commitGeminiSessionCookie(req, res, sessionId, {
+          slot: winner.slot,
+          fingerprint: winner.keyLabel,
+          projectId: null,
+        });
+      }
+
+      res.json({
+        success: true,
+        answer: winner.data,
+        modelUsed: winner.model,
+        activeSlot: winner.slot,
+        modelAvailability: geminiManager.getIndependentModelHealth(),
+      });
+    } catch (error) {
+      if (abortController.signal.aborted || res.writableEnded) return;
+      const friendly = getFriendlyApiError(
+        error,
+        "Advanced reasoning temporarily unavailable. Your waste scan results are still available."
+      );
+      logUpstreamError("/api/chat", error, friendly.status, friendly.code);
+      res.status(friendly.status).json({
+        code: friendly.code,
+        error: friendly.message,
+        modelAvailability: geminiManager.getIndependentModelHealth(),
+      });
+    } finally {
+      res.off("close", onResClose);
+    }
+  });
+
+  // ============================================================
+  // 2B. OPTIONAL INDEPENDENT HYDROGEN ADVANCED REASONING ENDPOINT
+  // Strictly uses gemini-4-hydrogen. Never used for waste classification
+  // and never blocks, delays, or alters scan results on failure/429/timeout.
+  // ============================================================
+  app.post("/api/reasoning", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    if (!isAllowedSessionOriginRequest(req)) {
+      res.status(403).json({
+        success: false,
+        code: "FORBIDDEN_ORIGIN",
+        message: "Origin not permitted.",
+      });
+      return;
+    }
+
+    const ip = req.ip || "unknown";
+    if (!checkChatRateLimit(ip)) {
+      res.status(429).json({
+        success: false,
+        code: "HYDROGEN_QUOTA_EXHAUSTED",
+        message: "Advanced reasoning temporarily unavailable. Your waste scan results are still available.",
+        modelAvailability: geminiManager.getIndependentModelHealth(),
+      });
+      return;
+    }
+
+    if (!geminiManager.isConfigured()) {
+      res.status(503).json({
+        success: false,
+        code: "HYDROGEN_UNAVAILABLE",
+        message: "Advanced reasoning temporarily unavailable. Your waste scan results are still available.",
+        modelAvailability: geminiManager.getIndependentModelHealth(),
+      });
+      return;
+    }
+
+    // Fail fast if Hydrogen itself is currently quota-exhausted or cooling down,
+    // without ever touching Flash-Lite's state.
+    const preHealth = geminiManager.getIndependentModelHealth();
+    if (!preHealth.hydrogen.available) {
+      res.status(preHealth.hydrogen.status === "quota_exhausted" ? 429 : 503).json({
+        success: false,
+        code:
+          preHealth.hydrogen.status === "quota_exhausted"
+            ? "HYDROGEN_QUOTA_EXHAUSTED"
+            : "HYDROGEN_UNAVAILABLE",
+        message: "Advanced reasoning temporarily unavailable. Your waste scan results are still available.",
+        modelAvailability: preHealth,
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      items?: unknown;
+      language?: unknown;
+      context?: unknown;
+    };
+
+    if (!Array.isArray(body.items) || body.items.length === 0 || body.items.length > 15) {
+      res.status(400).json({
+        success: false,
+        code: "INVALID_REQUEST",
+        message: "Provide between 1 and 15 scanned items for advanced reasoning.",
+      });
+      return;
+    }
+
+    const sanitizedItems: Array<{ label: string; category: string; material?: string }> = [];
+    for (const raw of body.items) {
+      if (!raw || typeof raw !== "object") continue;
+      const rec = raw as Record<string, unknown>;
+      const label = typeof rec.label === "string" ? rec.label.trim().slice(0, 80) : "";
+      const category = typeof rec.category === "string" ? rec.category.trim().slice(0, 32) : "";
+      const material =
+        typeof rec.material === "string" ? rec.material.trim().slice(0, 80) : undefined;
+      if (label && category) {
+        sanitizedItems.push({ label, category, material });
+      }
+    }
+
+    if (sanitizedItems.length === 0) {
+      res.status(400).json({
+        success: false,
+        code: "INVALID_REQUEST",
+        message: "No valid classified items supplied for advanced reasoning.",
+      });
+      return;
+    }
+
+    const language = body.language === "bn" ? "Bengali (Bangla)" : "English";
+    const extraContext =
+      typeof body.context === "string" ? body.context.trim().slice(0, 240) : "";
+
+    const itemsSummary = sanitizedItems
+      .map(
+        (it, idx) =>
+          `${idx + 1}. ${it.label} [Category: ${it.category}${it.material ? `, Material: ${it.material}` : ""}]`
+      )
+      .join("\n");
+
+    const prompt = [
+      `Provide concise, practical advanced disposal reasoning in ${language} for these ALREADY-CLASSIFIED waste items.`,
+      `Do NOT reclassify or contradict their assigned waste categories.`,
+      `Items:\n${itemsSummary}`,
+      extraContext ? `Context: ${extraContext}` : "",
+      `Return strictly valid JSON with keys:`,
+      `- "summary": 1-2 sentences explaining the combined environmental and recycling priority of this batch.`,
+      `- "disposalReasoning": 2-3 concise sentences explaining WHY these materials must be separated or prepped this way.`,
+      `- "environmentalContext": 1-2 concise sentences on lifecycle/contamination impact.`,
+      `- "contaminationTips": array of 2-4 short actionable tips (max 120 chars each).`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const reasoningSchema = {
+      type: Type.OBJECT,
+      properties: {
+        summary: { type: Type.STRING },
+        disposalReasoning: { type: Type.STRING },
+        environmentalContext: { type: Type.STRING },
+        contaminationTips: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+        },
+      },
+      required: ["summary", "disposalReasoning", "environmentalContext", "contaminationTips"],
+    };
+
+    const abortController = new AbortController();
+    const onResClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on("close", onResClose);
+
+    const { sessionId, cookieHint, hadCookie } = resolveGeminiSession(req);
+    try {
+      let parsedReasoning: {
+        summary: string;
+        disposalReasoning: string;
+        environmentalContext: string;
+        contaminationTips: string[];
+      } | null = null;
+
+      const outcome = await generateWithManagedFallback({
+        feature: "evoguide",
+        requestType: "advanced_reasoning",
+        preferredModels: [HYDROGEN_REASONING_MODEL],
+        maxTransientAttempts: 1,
+        getTimeoutMs: () => 18_000,
+        parentSignal: abortController.signal,
+        sessionId,
+        cookieHint,
+        runner: async ({ ai, model, supportsThinkingLow, abortSignal }) => {
+          assertReasoningModelAllowed(model);
+          const response = await ai.models.generateContent({
+            model,
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            config: {
+              abortSignal,
+              responseMimeType: "application/json",
+              responseSchema: reasoningSchema,
+              maxOutputTokens: 1024,
+              ...(modelSupportsTemperature(model) ? { temperature: 0.25 } : {}),
               ...(supportsThinkingLow ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
             },
-          }),
+          });
+
+          const extracted = extractGeminiResponseText(response);
+          const jsonAttempt = extractJsonPayload(extracted.text);
+          if (!jsonAttempt.ok || !jsonAttempt.value || typeof jsonAttempt.value !== "object" || Array.isArray(jsonAttempt.value)) {
+            throw createInvalidAiResponseError(
+              `[/api/reasoning] Invalid JSON from ${model}: ${jsonAttempt.ok ? "not an object" : jsonAttempt.reason}`
+            );
+          }
+          const rec = jsonAttempt.value as Record<string, unknown>;
+          const summary = typeof rec.summary === "string" ? rec.summary.trim() : "";
+          const disposalReasoning =
+            typeof rec.disposalReasoning === "string" ? rec.disposalReasoning.trim() : "";
+          const environmentalContext =
+            typeof rec.environmentalContext === "string" ? rec.environmentalContext.trim() : "";
+          const contaminationTips = Array.isArray(rec.contaminationTips)
+            ? rec.contaminationTips
+                .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+                .map((t) => t.trim().slice(0, 160))
+                .slice(0, 5)
+            : [];
+
+          if (!summary && !disposalReasoning) {
+            throw createInvalidAiResponseError("[/api/reasoning] Empty reasoning payload.");
+          }
+
+          parsedReasoning = {
+            summary: summary || disposalReasoning,
+            disposalReasoning: disposalReasoning || summary,
+            environmentalContext,
+            contaminationTips,
+          };
+          return response;
+        },
       });
 
       if (!hadCookie || outcome.slotSwitched || cookieHint?.slot !== outcome.slot) {
@@ -1735,20 +2344,44 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
         });
       }
 
-      const answer = (outcome.result.text ?? "").trim();
-      if (!answer) {
-        throw new Error("Empty AI response");
+      if (!parsedReasoning) {
+        res.status(502).json({
+          success: false,
+          code: "HYDROGEN_INVALID_RESPONSE",
+          message: "Advanced reasoning temporarily unavailable. Your waste scan results are still available.",
+          modelAvailability: geminiManager.getIndependentModelHealth(),
+        });
+        return;
       }
 
-      res.json({ success: true, answer });
+      res.json({
+        success: true,
+        modelUsed: outcome.model,
+        activeSlot: outcome.slot,
+        reasoning: parsedReasoning,
+        modelAvailability: geminiManager.getIndependentModelHealth(),
+      });
     } catch (error) {
       if (abortController.signal.aborted || res.writableEnded) return;
       const friendly = getFriendlyApiError(
         error,
-        "EvoGuide couldn't generate a response right now. Please try again shortly."
+        "Advanced reasoning temporarily unavailable. Your waste scan results are still available."
       );
-      logUpstreamError("/api/chat", error, friendly.status, friendly.code);
-      res.status(friendly.status).json({ code: friendly.code, error: friendly.message });
+      const hydrogenCode =
+        friendly.status === 429
+          ? "HYDROGEN_QUOTA_EXHAUSTED"
+          : friendly.code === "TIMEOUT" || friendly.status === 504
+            ? "HYDROGEN_TIMEOUT"
+            : friendly.code === "INVALID_JSON"
+              ? "HYDROGEN_INVALID_RESPONSE"
+              : "HYDROGEN_UNAVAILABLE";
+      logUpstreamError("/api/reasoning", error, friendly.status, hydrogenCode);
+      res.status(friendly.status).json({
+        success: false,
+        code: hydrogenCode,
+        message: "Advanced reasoning temporarily unavailable. Your waste scan results are still available.",
+        modelAvailability: geminiManager.getIndependentModelHealth(),
+      });
     } finally {
       res.off("close", onResClose);
     }
@@ -1758,13 +2391,17 @@ Write all human-readable fields in ${language}, while keeping "objectId" exact a
   // 3. NEARBY RECYCLING CENTRES FINDER (Google Maps Grounding)
   // ============================================================
   app.post("/api/recycling-centers", async (req, res) => {
+    if (!isAllowedSessionOriginRequest(req)) {
+      res.status(403).json({ code: "FORBIDDEN_ORIGIN", error: "Origin not permitted." });
+      return;
+    }
     const ip = req.ip || "unknown";
-    if (!checkRateLimit(ip)) {
+    if (!checkChatRateLimit(ip)) {
       res.status(429).json({ error: "Too many search requests. Please wait a moment." });
       return;
     }
 
-    if (!geminiManager.isConfigured()) {
+    if (!isAnyAiKeyConfigured()) {
       res.status(503).json({
         error: "Recycling centre search requires the Gemini API key in Settings > Secrets.",
       });
@@ -1866,31 +2503,37 @@ Do not invent facilities or addresses.`;
         };
       }
 
-      const outcome = await generateWithManagedFallback({
-        feature: "evoguide",
-        requestType: "recycling_centers",
-        preferredModels: [INTERACTIVE_MODEL, REASONING_MODEL],
+      const winner = await parallelOrchestrator.executeParallelLanes({
+        routeLabel: "RECYCLING-CENTERS",
+        lanes: DEFAULT_PARALLEL_MODEL_LANES,
+        preferredSlot: cookieHint?.slot ?? null,
         parentSignal: abortController.signal,
-        sessionId,
-        cookieHint,
-        runner: ({ ai, model, abortSignal }) =>
-          ai.models.generateContent({
+        runner: async ({ ai, model, abortSignal }) => {
+          const response = await ai.models.generateContent({
             model,
             contents: prompt,
             config: {
               ...mapsConfig,
               abortSignal,
             },
-          }),
+          });
+          const extracted = extractGeminiResponseText(response);
+          const hasChunks =
+            (response.candidates?.[0]?.groundingMetadata?.groundingChunks?.length ?? 0) > 0;
+          if (!extracted.text && !hasChunks) {
+            throw new Error(`Empty recycling-centers response from ${model}`);
+          }
+          return response;
+        },
       });
-      if (!hadCookie || outcome.slotSwitched || cookieHint?.slot !== outcome.slot) {
+      if (!hadCookie || cookieHint?.slot !== winner.slot) {
         commitGeminiSessionCookie(req, res, sessionId, {
-          slot: outcome.slot,
-          fingerprint: outcome.fingerprint,
-          projectId: outcome.projectId,
+          slot: winner.slot,
+          fingerprint: winner.keyLabel,
+          projectId: null,
         });
       }
-      const response = outcome.result;
+      const response = winner.data;
 
       const summary = (response.text ?? "").trim();
       const rawChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
@@ -1986,17 +2629,9 @@ Do not invent facilities or addresses.`;
   // ============================================================
   // STATIC / VITE FRONTEND SERVING
   // ============================================================
-  if (!IS_PRODUCTION) {
-    const { createServer: createViteServer } = await import("vite");
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, "dist");
+  const mountStaticDist = () => {
     app.use(
-      express.static(distDir, {
+      express.static(DIST_DIR, {
         setHeaders(res, filePath) {
           if (filePath.includes(`${path.sep}assets${path.sep}`)) {
             res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
@@ -2009,7 +2644,7 @@ Do not invent facilities or addresses.`;
       })
     );
     app.get("*", (_req, res) => {
-      const indexFile = path.join(distDir, "index.html");
+      const indexFile = path.join(DIST_DIR, "index.html");
       if (fs.existsSync(indexFile)) {
         res.setHeader("Cache-Control", "no-cache");
         res.sendFile(indexFile);
@@ -2017,11 +2652,48 @@ Do not invent facilities or addresses.`;
         res.status(404).send("Build not found. Run npm run build first.");
       }
     });
+  };
+
+  if (!IS_PRODUCTION) {
+    try {
+      const { createServer: createViteServer } = await import("vite");
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: "spa",
+      });
+      app.use(vite.middlewares);
+    } catch (viteErr) {
+      if (HAS_DIST_BUILD) {
+        console.warn("Vite dev middleware unavailable; falling back to static dist/ bundle.", viteErr);
+        mountStaticDist();
+      } else {
+        throw viteErr;
+      }
+    }
+  } else {
+    mountStaticDist();
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`EVO server listening on http://localhost:${PORT}`);
+  const server = app.listen(PORT, "0.0.0.0", () => {
+    const poolDiag = apiKeyPool.getDiagnosticsSnapshot(DEFAULT_PARALLEL_MODEL_LANES);
+    const laneSummary = DEFAULT_PARALLEL_MODEL_LANES.map(
+      (l) => `${l.laneName} (${l.model})`
+    ).join(" || ");
+    console.log(
+      `EVO server listening on http://0.0.0.0:${PORT} (mode=${IS_PRODUCTION ? "production" : "development"})`
+    );
+    console.log(
+      `[GEMINI] ApiKeyPool loaded ${poolDiag.keyCount} key(s) [${poolDiag.maskedKeys.join(", ") || "none"}] | Parallel lanes: ${laneSummary}`
+    );
   });
+
+  const gracefulShutdown = (signal: string) => {
+    console.log(`Received ${signal}; shutting down EVO server gracefully.`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5_000).unref();
+  };
+  process.once("SIGTERM", () => gracefulShutdown("SIGTERM"));
+  process.once("SIGINT", () => gracefulShutdown("SIGINT"));
 }
 
 startServer().catch((err) => {

@@ -285,6 +285,7 @@ describe("GeminiKeyManager — 16 Mandatory Scenarios & Security", () => {
       env: {
         GEMINI_API_KEY: KEY_1,
         GEMINI_API_KEY_2: KEY_2,
+        GEMINI_PROJECT_ID: "123456",
       },
       clientFactory: (_key, slot) =>
         makeMockClient(async () => {
@@ -403,6 +404,7 @@ describe("GeminiKeyManager — 16 Mandatory Scenarios & Security", () => {
       env: {
         GEMINI_API_KEY: KEY_1,
         GEMINI_API_KEY_2: KEY_2,
+        GEMINI_PROJECT_ID: "shared-project-9",
       },
       sleep: async () => {},
       clientFactory: (_key, slot) =>
@@ -737,17 +739,19 @@ describe("GeminiKeyManager — 16 Mandatory Scenarios & Security", () => {
   });
 
   // Scenario 16: Multiple keys from the same project recognized as sharing one quota
-  it("Scenario 16: recognizes multiple keys in the same Google Cloud project as sharing one quota and propagates discovered project IDs", async () => {
-    let attemptCount = 0;
-    const manager = new GeminiKeyManager({
+  it("Scenario 16: recognizes multiple keys in the same Google Cloud project as sharing one quota and discovers shared project IDs safely", async () => {
+    // 16a. Explicitly configured shared project -> 0 wasted probes on slot 2
+    let explicitAttempts = 0;
+    const explicitShared = new GeminiKeyManager({
       env: {
         GEMINI_API_KEY: KEY_1,
         GEMINI_API_KEY_2: KEY_2,
+        GEMINI_PROJECT_ID: "evo-shared-proj",
       },
       sleep: async () => {},
       clientFactory: () =>
         makeMockClient(async () => {
-          attemptCount += 1;
+          explicitAttempts += 1;
           throw new Error(
             JSON.stringify({
               error: {
@@ -771,14 +775,8 @@ describe("GeminiKeyManager — 16 Mandatory Scenarios & Security", () => {
         }),
     });
 
-    // Both keys default to the same shared project before any call
-    const before = manager.getSanitizedStatus();
-    assert.equal(before.slots[0].projectId, DEFAULT_PROJECT_ID);
-    assert.equal(before.slots[1].projectId, DEFAULT_PROJECT_ID);
-
-    // Exhaust daily quota on INTERACTIVE_MODEL
     await assert.rejects(() =>
-      manager.executeWithModelFallback({
+      explicitShared.executeWithModelFallback({
         feature: "scanner",
         requestType: "vision_scan",
         preferredModels: [INTERACTIVE_MODEL],
@@ -786,21 +784,80 @@ describe("GeminiKeyManager — 16 Mandatory Scenarios & Security", () => {
         hasContent: (r) => Boolean(r.text),
       })
     );
-    assert.equal(attemptCount, 1, "Must NOT retry slot 2 because both slots share the same project quota");
+    assert.equal(explicitAttempts, 1, "Must NOT retry slot 2 when both slots explicitly share one project");
 
-    // Both slots now reflect discovered project ID and share the same quota entry
-    const after = manager.getSanitizedStatus();
+    // 16b. Untagged keys that BOTH report projects/evo-shared-proj -> discovered & warned once, then 0 calls on subsequent requests
+    let discoveredAttempts = 0;
+    const warnings: string[] = [];
+    const discoveredShared = new GeminiKeyManager({
+      env: {
+        GEMINI_API_KEY: KEY_1,
+        GEMINI_API_KEY_2: KEY_2,
+      },
+      sleep: async () => {},
+      onEvent: (ev) => {
+        if (ev.level === "warn") warnings.push(ev.message);
+      },
+      clientFactory: () =>
+        makeMockClient(async () => {
+          discoveredAttempts += 1;
+          throw new Error(
+            JSON.stringify({
+              error: {
+                code: 429,
+                status: "RESOURCE_EXHAUSTED",
+                message: "Quota exceeded for GenerateRequestsPerDayPerProjectPerModel-FreeTier on projects/evo-shared-proj",
+                details: [
+                  {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    violations: [
+                      {
+                        subject: "projects/evo-shared-proj",
+                        quotaId: "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                      },
+                    ],
+                  },
+                ],
+              },
+            })
+          );
+        }),
+    });
+
+    const before = discoveredShared.getSanitizedStatus();
+    assert.equal(before.slots[0].projectId, DEFAULT_PROJECT_ID);
+    assert.equal(before.slots[1].projectId, DEFAULT_PROJECT_ID);
+    assert.equal(before.slots[0].projectScope, "unverified");
+
+    await assert.rejects(() =>
+      discoveredShared.executeWithModelFallback({
+        feature: "scanner",
+        requestType: "vision_scan",
+        preferredModels: [INTERACTIVE_MODEL],
+        runner: ({ ai, model }) => ai.models.generateContent({ model, contents: "img" }),
+        hasContent: (r) => Boolean(r.text),
+      })
+    );
+    assert.equal(discoveredAttempts, 2, "Untagged slot 2 is tried once and confirmed to share the same Google Cloud project");
+    assert.equal(
+      warnings.some((w) => w.includes("Shared Google Cloud project detected")),
+      true,
+      "Should emit a clear warning when two untagged keys are discovered to share one Google Cloud project"
+    );
+
+    const after = discoveredShared.getSanitizedStatus();
     assert.equal(after.slots[0].projectId, "project:evo-shared-proj");
     assert.equal(after.slots[1].projectId, "project:evo-shared-proj");
+    assert.equal(after.slots[0].projectScope, "discovered");
+    assert.equal(after.slots[1].projectScope, "discovered");
     assert.equal(after.quotaStatus.length, 1);
     assert.equal(after.quotaStatus[0].projectId, "project:evo-shared-proj");
     assert.equal(after.quotaStatus[0].status, "daily_quota_exhausted");
 
-    // Even if slot 1 is later marked unavailable and slot 2 becomes active,
-    // slot 2 STILL sees the shared project quota as exhausted and makes 0 upstream calls!
+    // Subsequent request must make ZERO upstream calls because shared project quota is now known exhausted
     await assert.rejects(
       () =>
-        manager.executeWithModelFallback({
+        discoveredShared.executeWithModelFallback({
           feature: "scanner",
           requestType: "vision_scan",
           preferredModels: [INTERACTIVE_MODEL],
@@ -809,7 +866,7 @@ describe("GeminiKeyManager — 16 Mandatory Scenarios & Security", () => {
         }),
       (err: unknown) => (err as { code?: string }).code === "QUOTA_EXHAUSTED"
     );
-    assert.equal(attemptCount, 1, "Second request must be blocked immediately by shared project quota");
+    assert.equal(discoveredAttempts, 2, "Second request must be blocked immediately with 0 upstream calls");
   });
 
   // Security & secret redaction verification

@@ -249,7 +249,17 @@ export async function extractSobelMapFromImage(
           const req: SobelWorkerRequest = { id, width: w, height: h, bitmap };
           return await new Promise<SobelGradientMap>((resolve, reject) => {
             pendingSobelRequests.set(id, { resolve, reject });
-            worker.postMessage(req, [bitmap]);
+            try {
+              worker.postMessage(req, [bitmap]);
+            } catch (postErr) {
+              pendingSobelRequests.delete(id);
+              try {
+                bitmap.close();
+              } catch {
+                // Already detached or closed
+              }
+              reject(postErr);
+            }
           });
         }
 

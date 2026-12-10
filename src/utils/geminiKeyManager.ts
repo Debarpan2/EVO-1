@@ -37,7 +37,8 @@ export type GeminiRequestType =
   | "classify"
   | "analyze_objects"
   | "evoguide_chat"
-  | "recycling_centers";
+  | "recycling_centers"
+  | "advanced_reasoning";
 
 export type KeySlotHealth =
   | "healthy"
@@ -48,6 +49,7 @@ export type GeminiErrorCategory =
   | "credential_invalid"
   | "credential_restricted"
   | "project_config_error"
+  | "model_access_error"
   | "quota_rpd"
   | "quota_tpm"
   | "quota_rpm"
@@ -98,6 +100,7 @@ export interface UsageCounter {
 
 export interface ProjectModelQuotaStatus {
   projectId: string;
+  slot?: number;
   model: string;
   status: "ok" | "rate_limited" | "daily_quota_exhausted";
   quotaScope: "rpm" | "tpm" | "rpd" | null;
@@ -107,13 +110,18 @@ export interface ProjectModelQuotaStatus {
   lastErrorReason: string | null;
 }
 
+export type KeyProjectScope = "explicit" | "discovered" | "unverified";
+
 export interface SanitizedKeySlotStatus {
   slot: number;
   envVar: string;
   fingerprint: string;
   projectId: string;
+  projectScope: KeyProjectScope;
   health: KeySlotHealth;
   isActive: boolean;
+  rpdExhaustedModels: string[];
+  quotaResetAt: string | null;
   failureCategory: GeminiErrorCategory | null;
   lastFailureReason: string | null;
   unavailableSince: string | null;
@@ -175,6 +183,42 @@ export interface BatchLockSnapshot {
   quotaExhaustedRecorded: boolean;
 }
 
+export type PublicGeminiKeySlotStatus = "ready" | "quota_paused" | "unavailable";
+
+export interface PublicGeminiKeySlot {
+  slot: number;
+  status: PublicGeminiKeySlotStatus;
+  isActive: boolean;
+  quotaResetAt: string | null;
+}
+
+export interface ManualKeySelectionResult {
+  ok: boolean;
+  status: GeminiPreflightStatus;
+  code?: "INVALID_SLOT" | "SLOT_NOT_FOUND" | "SLOT_UNAVAILABLE" | "SLOT_QUOTA_PAUSED";
+  message: string;
+  slot: number | null;
+  fingerprint: string | null;
+  projectId: string | null;
+  checkedAt: string;
+  availableSlots: PublicGeminiKeySlot[];
+}
+
+export interface IndependentModelAvailability {
+  model: string;
+  available: boolean;
+  status: "available" | "quota_exhausted" | "cooldown" | "not_configured" | "unavailable";
+  cooldownUntil: string | null;
+  remainingCooldownMs: number;
+  healthySlotsCount: number;
+  totalSlotsCount: number;
+}
+
+export interface IndependentModelsHealth {
+  flashLite: IndependentModelAvailability;
+  hydrogen: IndependentModelAvailability;
+}
+
 export interface SanitizedGeminiManagerStatus {
   configuredKeyCount: number;
   availableKeyCount: number;
@@ -182,6 +226,7 @@ export interface SanitizedGeminiManagerStatus {
   activeSlot: number | null;
   activeFingerprint: string | null;
   activeProjectId: string | null;
+  modelAvailability: IndependentModelsHealth;
   duplicateSlotsSkipped: Array<{ slot: number; envVar: string; duplicateOfSlot: number }>;
   invalidSlotsSkipped: Array<{ slot: number; envVar: string; reason: string }>;
   unavailableCredentials: Array<{
@@ -235,6 +280,7 @@ interface InternalKeySlot {
   fingerprint: string;
   projectId: string;
   explicitProjectId: boolean;
+  projectScope: KeyProjectScope;
   health: KeySlotHealth;
   failureCategory: GeminiErrorCategory | null;
   lastFailureReason: string | null;
@@ -358,8 +404,8 @@ const PLACEHOLDER_KEY_PATTERNS = [
   /^\.{3,}$/,
 ];
 
-const DEFAULT_DAILY_QUOTA_COOLDOWN_MS = 15 * 60_000;
-const MAX_DAILY_QUOTA_COOLDOWN_CAP_MS = 60 * 60_000;
+const MAX_DAILY_QUOTA_COOLDOWN_CAP_MS = 24 * 60 * 60_000;
+const MIN_DAILY_QUOTA_COOLDOWN_MS = 60_000;
 const DEFAULT_RPM_COOLDOWN_MS = 15_000;
 const MAX_RPM_COOLDOWN_MS = 120_000;
 const DEFAULT_PROJECT_CONFIG_COOLDOWN_MS = 5 * 60_000;
@@ -368,6 +414,36 @@ const DEFAULT_PROBE_TIMEOUT_MS = 6_000;
 const DEFAULT_MAX_TRACKED_SESSIONS = 2048;
 const DEFAULT_MAX_TRACKED_BATCHES = 512;
 const DEFAULT_BATCH_LOCK_TTL_MS = 15 * 60_000;
+
+/**
+ * Computes milliseconds remaining until the next 00:00 America/Los_Angeles (Pacific Time),
+ * which is when Google Gemini API daily (RPD) quotas reset.
+ */
+export function computeMsUntilNextPacificMidnight(nowMs: number): number {
+  try {
+    const formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Los_Angeles",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    const parts = formatter.formatToParts(new Date(nowMs));
+    const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+    const hour = get("hour");
+    const minute = get("minute");
+    const second = get("second");
+    const elapsedTodayMs = ((hour * 60 + minute) * 60 + second) * 1000;
+    const remainingMs = 24 * 60 * 60_000 - elapsedTodayMs;
+    // Clamp safely between 1 minute and 24 hours (handles DST transitions gracefully)
+    return Math.min(MAX_DAILY_QUOTA_COOLDOWN_CAP_MS, Math.max(MIN_DAILY_QUOTA_COOLDOWN_MS, remainingMs));
+  } catch {
+    return MAX_DAILY_QUOTA_COOLDOWN_CAP_MS;
+  }
+}
 
 const defaultSleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, ms)));
@@ -668,11 +744,13 @@ const PROJECT_CONFIG_REASONS = new Set([
 /**
  * Classifies any Gemini upstream/network/SDK error into an exact operational category,
  * preserving the actual underlying error reason and distinguishing:
- * - Individual invalid/revoked/restricted credentials (fail over)
- * - Project-level permission/configuration errors (do NOT thrash same-project keys)
- * - 429 RPM / TPM / RPD quotas (NEVER rotate keys; backoff or pause per project+model)
+ * - Individual invalid/revoked/restricted credentials (mark unavailable & fail over)
+ * - Project-level permission/configuration errors (403; never misclassify as RPD; skip same-project keys)
+ * - Model access / not found errors (404; report clearly; never misclassify as RPD or disable key)
+ * - 429 RPD daily quotas (pause key until reset & immediately fail over to next distinct eligible key)
+ * - 429 RPM/TPM transient rate limits (bounded backoff on same key; never permanently disable key)
  * - 400 malformed requests (NEVER rotate keys or retry)
- * - 503 transient spikes (bounded retry with backoff + jitter)
+ * - 503 / network transient errors (bounded retry with backoff + jitter on same key; NEVER rotate keys)
  * - 504 timeouts (never rotate keys)
  */
 export function classifyGeminiError(
@@ -870,7 +948,7 @@ export function classifyGeminiError(
     };
   }
 
-  // 7. HTTP 429 Quota / Rate Limit (project + model level; NEVER rotate keys!)
+  // 7. HTTP 429 Quota / Rate Limit (distinguish RPD daily exhaustion vs temporary RPM/TPM)
   if (
     explicitCode === "QUOTA_EXHAUSTED" ||
     explicitCode === "RATE_LIMIT" ||
@@ -884,21 +962,29 @@ export function classifyGeminiError(
       );
     const isRpm =
       /RequestsPerMinute|GenerateRequestsPerMinute|requests per minute|\bRPM\b/i.test(quotaText);
+    const hasExplicitDailyPattern =
+      /PerDay|RequestsPerDay|GenerateRequestsPerDay|TokensPerDay|requests per day|daily quota|daily limit|\bRPD\b|limit:\s*0\b/i.test(
+        quotaText
+      );
+    const hasBillingOrFreeTierQuotaExhaustion =
+      /exceeded your current quota/i.test(quotaText) &&
+      /plan and billing|billing details|free_tier|free tier/i.test(quotaText);
+    const hasLongRetryDelay =
+      structured.retryDelayMs !== null && structured.retryDelayMs >= 5 * 60_000;
+
     const isRpd =
-      !isTpm &&
-      !isRpm &&
-      (explicitCode === "QUOTA_EXHAUSTED" ||
-        /PerDay|RequestsPerDay|GenerateRequestsPerDay|requests per day|daily quota|\bRPD\b/i.test(
-          quotaText
-        ) ||
-        isDailyQuotaError(err));
+      explicitCode === "QUOTA_EXHAUSTED" ||
+      hasExplicitDailyPattern ||
+      (!isTpm &&
+        !isRpm &&
+        (hasBillingOrFreeTierQuotaExhaustion || hasLongRetryDelay || isDailyQuotaError(err)));
 
     if (isRpd) {
       return {
         category: "quota_rpd",
         httpStatus: 429,
         code: "QUOTA_EXHAUSTED",
-        sanitizedReason: "Daily project/model Gemini API quota exhausted (RPD).",
+        sanitizedReason: "Daily Gemini API quota exhausted (RPD).",
         retryDelayMs: structured.retryDelayMs,
         projectId: structured.projectId,
         quotaMetric: structured.quotaMetric,
@@ -943,6 +1029,35 @@ export function classifyGeminiError(
       shouldPauseDailyQuota: false,
       shouldCooldownRateLimit: true,
       isRetryableTransient: true,
+    };
+  }
+
+  // 7b. HTTP 404 Model Access / Not Found (report clearly; NEVER treat as RPD quota exhaustion)
+  if (
+    explicitCode === "MODEL_ACCESS_ERROR" ||
+    status === 404 ||
+    lower.includes("not_found") ||
+    /model.+not found|not supported for generatecontent|does not have access to model/i.test(
+      combinedText
+    )
+  ) {
+    return {
+      category: "model_access_error",
+      httpStatus: 404,
+      code: "MODEL_ACCESS_ERROR",
+      sanitizedReason: sanitizeDiagnosticText(
+        structured.message || "Requested Gemini model is not accessible or not found (HTTP 404).",
+        knownSecrets
+      ),
+      retryDelayMs: null,
+      projectId: structured.projectId,
+      quotaMetric: null,
+      quotaId: null,
+      shouldFailoverCredential: false,
+      shouldMarkProjectMisconfigured: false,
+      shouldPauseDailyQuota: false,
+      shouldCooldownRateLimit: false,
+      isRetryableTransient: false,
     };
   }
 
@@ -1000,14 +1115,18 @@ export function classifyGeminiError(
     };
   }
 
-  // 10. Network errors
+  // 10. Network errors (bounded retry; do NOT rotate keys)
   if (
     explicitCode === "NETWORK_ERROR" ||
     lower.includes("fetch failed") ||
+    lower.includes("failed to fetch") ||
     lower.includes("econnrefused") ||
     lower.includes("econnreset") ||
     lower.includes("enotfound") ||
     lower.includes("etimedout") ||
+    lower.includes("eai_again") ||
+    lower.includes("epipe") ||
+    lower.includes("socket hang up") ||
     lower.includes("network")
   ) {
     return {
@@ -1154,6 +1273,7 @@ export class GeminiKeyManager {
   private readonly evoguideRpmBudget: number;
   private readonly evoguideRpmBudgetUnderScannerLoad: number;
   private readonly dailyQuotaCooldownCapMs: number;
+  private readonly explicitDailyQuotaCooldownCapMs: number | null;
   private readonly projectConfigCooldownMs: number;
   private readonly healthCacheTtlMs: number;
   private readonly probeTimeoutMs: number;
@@ -1170,6 +1290,7 @@ export class GeminiKeyManager {
 
   private readonly clientCache = new Map<string, GeminiClientLike>();
   private readonly quotaMap = new Map<string, ProjectModelQuotaEntry>();
+  private readonly slotQuotaMap = new Map<string, ProjectModelQuotaEntry>();
   private readonly projectConfigErrors = new Map<string, ProjectConfigErrorEntry>();
   private readonly sessionLocks = new Map<string, SessionLockRecord>();
   private readonly batchLocks = new Map<string, BatchLockSnapshot>();
@@ -1199,10 +1320,12 @@ export class GeminiKeyManager {
       1,
       options.evoguideRpmBudgetUnderScannerLoad ?? 6
     );
-    this.dailyQuotaCooldownCapMs = Math.min(
-      MAX_DAILY_QUOTA_COOLDOWN_CAP_MS,
-      Math.max(1_000, options.dailyQuotaCooldownCapMs ?? DEFAULT_DAILY_QUOTA_COOLDOWN_MS)
-    );
+    this.explicitDailyQuotaCooldownCapMs =
+      options.dailyQuotaCooldownCapMs !== undefined
+        ? Math.min(MAX_DAILY_QUOTA_COOLDOWN_CAP_MS, Math.max(1_000, options.dailyQuotaCooldownCapMs))
+        : null;
+    this.dailyQuotaCooldownCapMs =
+      this.explicitDailyQuotaCooldownCapMs ?? MAX_DAILY_QUOTA_COOLDOWN_CAP_MS;
     this.projectConfigCooldownMs = Math.max(
       1_000,
       options.projectConfigCooldownMs ?? DEFAULT_PROJECT_CONFIG_COOLDOWN_MS
@@ -1281,6 +1404,7 @@ export class GeminiKeyManager {
     const duplicates: Array<{ slot: number; envVar: string; duplicateOfSlot: number }> = [];
     const invalids: Array<{ slot: number; envVar: string; reason: string }> = [];
 
+    const hasExplicitGlobalProject = Boolean(this.envSource.GEMINI_PROJECT_ID?.trim());
     const sharedDefaultProject = this.normalizeProjectId(this.envSource.GEMINI_PROJECT_ID);
 
     for (let i = 0; i < MAX_GEMINI_KEY_SLOTS; i++) {
@@ -1320,20 +1444,31 @@ export class GeminiKeyManager {
       }
       seenFingerprints.set(fingerprint, slotNumber);
 
+      const prev = !force ? previousByFp.get(fingerprint) : undefined;
       const rawSlotProject = this.envSource[GEMINI_PROJECT_ENV_NAMES[i]];
       const explicitSlotProject = Boolean(rawSlotProject?.trim());
+      const isExplicitProject = explicitSlotProject || hasExplicitGlobalProject;
+      const projectScope: KeyProjectScope = isExplicitProject
+        ? "explicit"
+        : prev?.projectScope === "discovered"
+          ? "discovered"
+          : "unverified";
       const projectId = explicitSlotProject
         ? this.normalizeProjectId(rawSlotProject)
-        : sharedDefaultProject;
+        : hasExplicitGlobalProject
+          ? sharedDefaultProject
+          : prev && prev.projectScope === "discovered"
+            ? prev.projectId
+            : DEFAULT_PROJECT_ID;
 
-      const prev = !force ? previousByFp.get(fingerprint) : undefined;
       nextSlots.push({
         slot: slotNumber,
         envVar,
         rawKey: validation.normalized,
         fingerprint,
         projectId,
-        explicitProjectId: explicitSlotProject,
+        explicitProjectId: isExplicitProject,
+        projectScope,
         health: prev ? prev.health : "healthy",
         failureCategory: prev ? prev.failureCategory : null,
         lastFailureReason: prev ? prev.lastFailureReason : null,
@@ -1356,6 +1491,7 @@ export class GeminiKeyManager {
 
     if (this.configSignature !== "" && sig !== this.configSignature) {
       this.quotaMap.clear();
+      this.slotQuotaMap.clear();
       this.projectConfigErrors.clear();
       this.batchLocks.clear();
       for (const [sid, rec] of Array.from(this.sessionLocks.entries())) {
@@ -1415,6 +1551,23 @@ export class GeminiKeyManager {
     return `${projectId}::${model}`;
   }
 
+  private getSlotQuotaKey(fingerprint: string, model: string): string {
+    return `${fingerprint}::${model}`;
+  }
+
+  private computeDailyQuotaCooldownMs(providerRetryDelayMs: number | null): number {
+    if (this.explicitDailyQuotaCooldownCapMs !== null) {
+      return Math.min(
+        providerRetryDelayMs ?? this.explicitDailyQuotaCooldownCapMs,
+        this.explicitDailyQuotaCooldownCapMs
+      );
+    }
+    if (providerRetryDelayMs !== null && providerRetryDelayMs >= 5 * 60_000) {
+      return Math.min(providerRetryDelayMs, MAX_DAILY_QUOTA_COOLDOWN_CAP_MS);
+    }
+    return computeMsUntilNextPacificMidnight(this.now());
+  }
+
   private getActiveQuotaEntry(projectId: string, model: string): ProjectModelQuotaEntry | null {
     const key = this.getQuotaKey(projectId, model);
     const entry = this.quotaMap.get(key);
@@ -1424,6 +1577,88 @@ export class GeminiKeyManager {
       return null;
     }
     return entry;
+  }
+
+  private getActiveSlotOnlyQuotaEntry(
+    fingerprint: string,
+    model: string
+  ): ProjectModelQuotaEntry | null {
+    const key = this.getSlotQuotaKey(fingerprint, model);
+    const entry = this.slotQuotaMap.get(key);
+    if (!entry) return null;
+    if (entry.untilMs <= this.now()) {
+      this.slotQuotaMap.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  /**
+   * Returns active quota entry for a specific key slot + model, consulting both
+   * per-key tracking and (when the slot belongs to an explicit or discovered Google Cloud
+   * project) verified project-level tracking. Automatically clears expired entries.
+   */
+  private getActiveQuotaForSlotModel(
+    slot: InternalKeySlot,
+    model: string
+  ): ProjectModelQuotaEntry | null {
+    const slotEntry = this.getActiveSlotOnlyQuotaEntry(slot.fingerprint, model);
+    const projEntry =
+      slot.projectScope !== "unverified"
+        ? this.getActiveQuotaEntry(slot.projectId, model)
+        : null;
+
+    if (!slotEntry) return projEntry;
+    if (!projEntry) return slotEntry;
+    if (slotEntry.status === "daily_quota_exhausted" && projEntry.status !== "daily_quota_exhausted") {
+      return slotEntry;
+    }
+    if (projEntry.status === "daily_quota_exhausted" && slotEntry.status !== "daily_quota_exhausted") {
+      return projEntry;
+    }
+    return slotEntry.untilMs >= projEntry.untilMs ? slotEntry : projEntry;
+  }
+
+  /**
+   * Idempotently records quota exhaustion or temporary RPM/TPM cooldown for a slot + model.
+   * For verified (explicit or discovered) projects, also records project-level quota so
+   * other keys known to share that exact Google Cloud project are immediately skipped.
+   */
+  private recordQuotaForSlotModel(
+    slot: InternalKeySlot,
+    model: string,
+    entry: ProjectModelQuotaEntry
+  ): void {
+    const slotKey = this.getSlotQuotaKey(slot.fingerprint, model);
+    const existingSlot = this.getActiveSlotOnlyQuotaEntry(slot.fingerprint, model);
+    if (
+      !(
+        existingSlot &&
+        existingSlot.status === "daily_quota_exhausted" &&
+        (entry.status !== "daily_quota_exhausted" || existingSlot.untilMs >= entry.untilMs)
+      )
+    ) {
+      this.slotQuotaMap.set(slotKey, entry);
+    }
+
+    if (slot.projectScope !== "unverified") {
+      const projKey = this.getQuotaKey(slot.projectId, model);
+      const existingProj = this.getActiveQuotaEntry(slot.projectId, model);
+      if (
+        !(
+          existingProj &&
+          existingProj.status === "daily_quota_exhausted" &&
+          (entry.status !== "daily_quota_exhausted" || existingProj.untilMs >= entry.untilMs)
+        )
+      ) {
+        this.quotaMap.set(projKey, entry);
+      }
+    }
+  }
+
+  private isSlotDailyQuotaExhaustedForModel(slot: InternalKeySlot, model: string): boolean {
+    const q = this.getActiveQuotaForSlotModel(slot, model);
+    return q?.status === "daily_quota_exhausted";
   }
 
   private getActiveProjectConfigError(projectId: string): ProjectConfigErrorEntry | null {
@@ -1438,6 +1673,26 @@ export class GeminiKeyManager {
           s.lastFailureReason = null;
           s.unavailableSince = null;
         }
+      }
+      return null;
+    }
+    return entry;
+  }
+
+  private getActiveConfigErrorForSlot(slot: InternalKeySlot): ProjectConfigErrorEntry | null {
+    if (slot.projectScope !== "unverified") {
+      return this.getActiveProjectConfigError(slot.projectId);
+    }
+    const perSlotKey = `slot:${slot.fingerprint}`;
+    const entry = this.projectConfigErrors.get(perSlotKey);
+    if (!entry) return null;
+    if (entry.untilMs <= this.now()) {
+      this.projectConfigErrors.delete(perSlotKey);
+      if (slot.health === "project_misconfigured") {
+        slot.health = "healthy";
+        slot.failureCategory = null;
+        slot.lastFailureReason = null;
+        slot.unavailableSince = null;
       }
       return null;
     }
@@ -1541,40 +1796,46 @@ export class GeminiKeyManager {
   /**
    * Returns true ONLY when two slots are verified or explicitly configured to belong
    * to genuinely different Google Cloud projects.
-   * Untagged slots sharing DEFAULT_PROJECT_ID are NEVER assumed to be distinct projects.
    */
   public isKnownDistinctProject(slotA: InternalKeySlot, slotB: InternalKeySlot): boolean {
-    if (slotA.projectId === slotB.projectId) return false;
-    if (slotA.projectId === DEFAULT_PROJECT_ID || slotB.projectId === DEFAULT_PROJECT_ID) {
+    if (slotA.projectScope === "unverified" || slotB.projectScope === "unverified") {
       return false;
     }
-    return true;
+    return slotA.projectId !== slotB.projectId;
+  }
+
+  /**
+   * Returns true ONLY when two slots are explicitly configured OR proven via Google
+   * API error metadata to belong to the exact same Google Cloud project.
+   * Untagged keys without a shared GEMINI_PROJECT_ID are treated as independent
+   * failover candidates until proven otherwise.
+   */
+  public areSlotsKnownSameProject(slotA: InternalKeySlot, slotB: InternalKeySlot): boolean {
+    if (slotA.slot === slotB.slot) return true;
+    if (slotA.projectScope === "unverified" || slotB.projectScope === "unverified") {
+      return false;
+    }
+    return slotA.projectId === slotB.projectId;
   }
 
   private isSlotProbeFresh(slot: InternalKeySlot): boolean {
     if (slot.health !== "healthy") return false;
-    if (this.getActiveProjectConfigError(slot.projectId)) return false;
+    if (this.getActiveConfigErrorForSlot(slot)) return false;
     if (slot.lastProbeOk !== true || slot.lastProbeAt === null) return false;
     return this.now() - slot.lastProbeAt < this.healthCacheTtlMs;
   }
 
-  private isProjectQuotaBlockedForAllModels(projectId: string, models: readonly string[]): boolean {
+  private isSlotQuotaBlockedForAllModels(slot: InternalKeySlot, models: readonly string[]): boolean {
     if (models.length === 0) return false;
-    return models.every((m) => {
-      const q = this.getActiveQuotaEntry(projectId, m);
-      return q !== null;
-    });
+    return models.every((m) => this.getActiveQuotaForSlotModel(slot, m) !== null);
   }
 
-  private isProjectDailyQuotaExhaustedForAllModels(
-    projectId: string,
+  private isSlotDailyQuotaExhaustedForAllModels(
+    slot: InternalKeySlot,
     models: readonly string[]
   ): boolean {
     if (models.length === 0) return false;
-    return models.every((m) => {
-      const q = this.getActiveQuotaEntry(projectId, m);
-      return q?.status === "daily_quota_exhausted";
-    });
+    return models.every((m) => this.isSlotDailyQuotaExhaustedForModel(slot, m));
   }
 
   private findSlotByNumber(slotNum: number | null): InternalKeySlot | null {
@@ -1582,20 +1843,36 @@ export class GeminiKeyManager {
     return this.slots.find((s) => s.slot === slotNum) ?? null;
   }
 
-  private findHealthyDistinctProjectSlot(
-    fromSlot: InternalKeySlot,
+  /**
+   * Finds the next eligible healthy slot for failover, skipping any slot in `excludedSlots`,
+   * any slot with an active config error, any slot known to share `fromSlot`'s verified
+   * Google Cloud project, and any slot whose daily quota is exhausted for `targetModels`.
+   * Prefers slots without temporary RPM/TPM cooldown over cooling slots.
+   */
+  private findEligibleFailoverSlot(
+    fromSlot: InternalKeySlot | null,
     excludedSlots: Set<number>,
-    models: readonly string[]
+    targetModels: readonly string[]
   ): InternalKeySlot | null {
+    let coolingFallback: InternalKeySlot | null = null;
     for (const candidate of this.slots) {
       if (excludedSlots.has(candidate.slot)) continue;
       if (candidate.health !== "healthy") continue;
-      if (this.getActiveProjectConfigError(candidate.projectId)) continue;
-      if (!this.isKnownDistinctProject(fromSlot, candidate)) continue;
-      if (this.isProjectQuotaBlockedForAllModels(candidate.projectId, models)) continue;
+      if (this.getActiveConfigErrorForSlot(candidate)) continue;
+      if (fromSlot && this.areSlotsKnownSameProject(fromSlot, candidate)) continue;
+      if (
+        targetModels.length > 0 &&
+        this.isSlotDailyQuotaExhaustedForAllModels(candidate, targetModels)
+      ) {
+        continue;
+      }
+      if (targetModels.length > 0 && this.isSlotQuotaBlockedForAllModels(candidate, targetModels)) {
+        if (!coolingFallback) coolingFallback = candidate;
+        continue;
+      }
       return candidate;
     }
-    return null;
+    return coolingFallback;
   }
 
   private getOrHydrateSessionLock(
@@ -1729,13 +2006,13 @@ export class GeminiKeyManager {
     }
 
     const probeFresh = this.isSlotProbeFresh(slot);
-    const blocked = this.isProjectQuotaBlockedForAllModels(slot.projectId, [
+    const blocked = this.isSlotQuotaBlockedForAllModels(slot, [
       INTERACTIVE_MODEL,
       REASONING_MODEL,
     ]);
     const ready =
       slot.health === "healthy" &&
-      !this.getActiveProjectConfigError(slot.projectId) &&
+      !this.getActiveConfigErrorForSlot(slot) &&
       !blocked &&
       probeFresh;
 
@@ -1801,7 +2078,8 @@ export class GeminiKeyManager {
 
     const existingSession = this.getOrHydrateSessionLock(sessionId, cookieHint);
     const previousSlotNumber = existingSession?.slot ?? null;
-    const preferredSlotNumber = existingSession?.pendingNextSlot ?? existingSession?.slot ?? null;
+    const preferredSlotNumber =
+      existingSession?.pendingNextSlot ?? existingSession?.slot ?? this.activeSlotNumber ?? null;
     const preferredSlot = this.findSlotByNumber(preferredSlotNumber);
 
     const orderedCandidates: InternalKeySlot[] = [];
@@ -1814,7 +2092,8 @@ export class GeminiKeyManager {
       }
     }
 
-    const blockedProjects = new Map<string, InternalKeySlot>();
+    const blockedSlots: InternalKeySlot[] = [];
+    const blockedProjectIds = new Set<string>();
     let failedEarlierSlot = false;
     let minRetryAfterMs: number | null = null;
 
@@ -1824,41 +2103,44 @@ export class GeminiKeyManager {
         continue;
       }
 
-      if (this.getActiveProjectConfigError(slot.projectId)) {
-        blockedProjects.set(slot.projectId, slot);
+      if (this.getActiveConfigErrorForSlot(slot)) {
+        blockedSlots.push(slot);
+        blockedProjectIds.add(slot.projectId);
         failedEarlierSlot = true;
         continue;
       }
 
-      let blockedBySameOrUnknownProject = false;
-      for (const blockedSlot of blockedProjects.values()) {
-        if (!this.isKnownDistinctProject(blockedSlot, slot)) {
-          blockedBySameOrUnknownProject = true;
+      let blockedByKnownSameProject = false;
+      for (const blockedSlot of blockedSlots) {
+        if (this.areSlotsKnownSameProject(blockedSlot, slot)) {
+          blockedByKnownSameProject = true;
           break;
         }
       }
-      if (blockedBySameOrUnknownProject) {
+      if (blockedByKnownSameProject) {
         continue;
       }
 
       const unblockedModels = preferredModels.filter(
-        (m) => !this.getActiveQuotaEntry(slot.projectId, m)
+        (m) => !this.getActiveQuotaForSlotModel(slot, m)
       );
       if (unblockedModels.length === 0) {
         for (const m of preferredModels) {
-          const entry = this.getActiveQuotaEntry(slot.projectId, m);
+          const entry = this.getActiveQuotaForSlotModel(slot, m);
           if (entry) {
             const rem = Math.max(0, entry.untilMs - this.now());
             minRetryAfterMs = minRetryAfterMs === null ? rem : Math.min(minRetryAfterMs, rem);
           }
         }
-        blockedProjects.set(slot.projectId, slot);
+        blockedSlots.push(slot);
+        blockedProjectIds.add(slot.projectId);
         failedEarlierSlot = true;
         continue;
       }
 
       const switched =
         (previousSlotNumber !== null && previousSlotNumber !== slot.slot) || failedEarlierSlot;
+      this.activeSlotNumber = slot.slot;
       this.lockSlotForSession(sessionId, slot, "ready");
       return {
         ok: true,
@@ -1873,11 +2155,11 @@ export class GeminiKeyManager {
         checkedAt: slot.lastProbeAt ? new Date(slot.lastProbeAt).toISOString() : nowIso,
         retryAfterMs: null,
         probeCount: 0,
-        quotaExhaustedProjects: Array.from(blockedProjects.keys()),
+        quotaExhaustedProjects: Array.from(blockedProjectIds),
       };
     }
 
-    const anyRateLimitedOnly = blockedProjects.size > 0 && minRetryAfterMs !== null;
+    const anyRateLimitedOnly = blockedSlots.length > 0 && minRetryAfterMs !== null;
     const status: GeminiPreflightStatus = anyRateLimitedOnly
       ? "temporarily_unavailable"
       : "no_usable_key";
@@ -1904,7 +2186,165 @@ export class GeminiKeyManager {
       checkedAt: nowIso,
       retryAfterMs: minRetryAfterMs,
       probeCount: 0,
-      quotaExhaustedProjects: Array.from(blockedProjects.keys()),
+      quotaExhaustedProjects: Array.from(blockedProjectIds),
+    };
+  }
+
+  /**
+   * Returns a strictly non-sensitive list of configured Gemini API key slots and
+   * their current availability for UI display and manual switching.
+   * Never exposes raw API keys, prefixes, environment variable names, or project IDs.
+   */
+  public getPublicKeySlots(options?: {
+    sessionId?: string;
+    cookieHint?: SessionSelectionHint | null;
+    preferredModels?: string[];
+  }): PublicGeminiKeySlot[] {
+    this.syncFromEnv();
+    const preferredModels =
+      options?.preferredModels && options.preferredModels.length > 0
+        ? options.preferredModels
+        : [INTERACTIVE_MODEL];
+    const existingSession = options?.sessionId
+      ? this.getOrHydrateSessionLock(options.sessionId, options.cookieHint)
+      : null;
+    const currentActiveSlot = existingSession?.slot ?? this.activeSlotNumber;
+
+    return this.slots.map((slot) => {
+      let status: PublicGeminiKeySlotStatus = "ready";
+      let quotaResetAt: string | null = null;
+
+      if (slot.health !== "healthy" || this.getActiveConfigErrorForSlot(slot)) {
+        status = "unavailable";
+      } else {
+        const activeQuotas = preferredModels
+          .map((m) => this.getActiveQuotaForSlotModel(slot, m))
+          .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+
+        if (activeQuotas.length === preferredModels.length) {
+          status = "quota_paused";
+          const earliestUntilMs = activeQuotas.reduce(
+            (min, entry) => Math.min(min, entry.untilMs),
+            activeQuotas[0].untilMs
+          );
+          quotaResetAt = new Date(earliestUntilMs).toISOString();
+        }
+      }
+
+      return {
+        slot: slot.slot,
+        status,
+        isActive: currentActiveSlot === slot.slot,
+        quotaResetAt,
+      };
+    });
+  }
+
+  /**
+   * Manually selects a configured Gemini API key slot for the active user session
+   * without triggering any upstream generation request (0 tokens, 0 quota consumed).
+   * Preserves automatic failover if the chosen key later reaches its daily quota limit.
+   */
+  public selectKeySlotManually(options: {
+    sessionId: string;
+    slot: number;
+    cookieHint?: SessionSelectionHint | null;
+    preferredModels?: string[];
+  }): ManualKeySelectionResult {
+    this.syncFromEnv();
+    const {
+      sessionId,
+      slot: requestedSlot,
+      cookieHint,
+      preferredModels = [INTERACTIVE_MODEL],
+    } = options;
+    const nowIso = new Date(this.now()).toISOString();
+
+    const existingSession = this.getOrHydrateSessionLock(sessionId, cookieHint);
+    const currentSlotObj = this.findSlotByNumber(existingSession?.slot ?? this.activeSlotNumber);
+
+    if (
+      typeof requestedSlot !== "number" ||
+      !Number.isInteger(requestedSlot) ||
+      requestedSlot < 1 ||
+      requestedSlot > MAX_GEMINI_KEY_SLOTS
+    ) {
+      return {
+        ok: false,
+        status: currentSlotObj ? "ready" : "no_usable_key",
+        code: "INVALID_SLOT",
+        message: "Please choose a valid API key slot.",
+        slot: currentSlotObj?.slot ?? null,
+        fingerprint: currentSlotObj?.fingerprint ?? null,
+        projectId: currentSlotObj?.projectId ?? null,
+        checkedAt: nowIso,
+        availableSlots: this.getPublicKeySlots({ sessionId, cookieHint, preferredModels }),
+      };
+    }
+
+    const targetSlot = this.findSlotByNumber(requestedSlot);
+    if (!targetSlot) {
+      return {
+        ok: false,
+        status: currentSlotObj ? "ready" : "no_usable_key",
+        code: "SLOT_NOT_FOUND",
+        message: `API Key ${requestedSlot} is not configured on this server.`,
+        slot: currentSlotObj?.slot ?? null,
+        fingerprint: currentSlotObj?.fingerprint ?? null,
+        projectId: currentSlotObj?.projectId ?? null,
+        checkedAt: nowIso,
+        availableSlots: this.getPublicKeySlots({ sessionId, cookieHint, preferredModels }),
+      };
+    }
+
+    if (targetSlot.health !== "healthy" || this.getActiveConfigErrorForSlot(targetSlot)) {
+      return {
+        ok: false,
+        status: currentSlotObj ? "ready" : "no_usable_key",
+        code: "SLOT_UNAVAILABLE",
+        message: `API Key ${requestedSlot} is currently unavailable.`,
+        slot: currentSlotObj?.slot ?? null,
+        fingerprint: currentSlotObj?.fingerprint ?? null,
+        projectId: currentSlotObj?.projectId ?? null,
+        checkedAt: nowIso,
+        availableSlots: this.getPublicKeySlots({ sessionId, cookieHint, preferredModels }),
+      };
+    }
+
+    const unblockedModels = preferredModels.filter(
+      (m) => !this.getActiveQuotaForSlotModel(targetSlot, m)
+    );
+    if (unblockedModels.length === 0) {
+      return {
+        ok: false,
+        status: currentSlotObj ? "ready" : "temporarily_unavailable",
+        code: "SLOT_QUOTA_PAUSED",
+        message: `API Key ${requestedSlot} is currently paused due to quota limits.`,
+        slot: currentSlotObj?.slot ?? null,
+        fingerprint: currentSlotObj?.fingerprint ?? null,
+        projectId: currentSlotObj?.projectId ?? null,
+        checkedAt: nowIso,
+        availableSlots: this.getPublicKeySlots({ sessionId, cookieHint, preferredModels }),
+      };
+    }
+
+    this.activeSlotNumber = targetSlot.slot;
+    this.lockSlotForSession(sessionId, targetSlot, "ready");
+    this.onEvent?.({
+      level: "info",
+      message: `[GeminiKeyManager] Manually switched active credential to slot ${targetSlot.slot} (${targetSlot.fingerprint}).`,
+      slot: targetSlot.slot,
+    });
+
+    return {
+      ok: true,
+      status: "ready",
+      message: "Gemini connection ready.",
+      slot: targetSlot.slot,
+      fingerprint: targetSlot.fingerprint,
+      projectId: targetSlot.projectId,
+      checkedAt: nowIso,
+      availableSlots: this.getPublicKeySlots({ sessionId, cookieHint, preferredModels }),
     };
   }
 
@@ -1998,12 +2438,12 @@ export class GeminiKeyManager {
     const preferredSlotNumber = existingSession?.pendingNextSlot ?? existingSession?.slot ?? null;
     const preferredSlot = this.findSlotByNumber(preferredSlotNumber);
 
-    // 1. Fast path: reuse previously active slot if cached health probe is fresh & project not blocked
+    // 1. Fast path: reuse previously active slot if cached health probe is fresh & slot not blocked
     if (
       !forceProbe &&
       preferredSlot &&
       this.isSlotProbeFresh(preferredSlot) &&
-      !this.isProjectQuotaBlockedForAllModels(preferredSlot.projectId, probeModels)
+      !this.isSlotQuotaBlockedForAllModels(preferredSlot, probeModels)
     ) {
       const switched =
         previousSlotNumber !== null && previousSlotNumber !== preferredSlot.slot;
@@ -2039,7 +2479,8 @@ export class GeminiKeyManager {
     let probeCount = 0;
     let sawTemporaryUnavailable = false;
     let minRetryAfterMs: number | null = null;
-    const blockedProjects = new Map<string, InternalKeySlot>();
+    const blockedSlots: InternalKeySlot[] = [];
+    const blockedProjectIds = new Set<string>();
     let failedEarlierSlot = false;
 
     for (const slot of orderedCandidates) {
@@ -2057,7 +2498,7 @@ export class GeminiKeyManager {
           checkedAt: nowIso(),
           retryAfterMs: null,
           probeCount,
-          quotaExhaustedProjects: Array.from(blockedProjects.keys()),
+          quotaExhaustedProjects: Array.from(blockedProjectIds),
         };
       }
 
@@ -2066,31 +2507,33 @@ export class GeminiKeyManager {
         continue;
       }
 
-      if (this.getActiveProjectConfigError(slot.projectId)) {
-        blockedProjects.set(slot.projectId, slot);
+      if (this.getActiveConfigErrorForSlot(slot)) {
+        blockedSlots.push(slot);
+        blockedProjectIds.add(slot.projectId);
         failedEarlierSlot = true;
         continue;
       }
 
-      // Enforce Google Cloud project-level grouping:
-      // If any previously blocked project is NOT provably distinct from this candidate slot, skip it!
-      let blockedBySameOrUnknownProject = false;
-      for (const blockedSlot of blockedProjects.values()) {
-        if (!this.isKnownDistinctProject(blockedSlot, slot)) {
-          blockedBySameOrUnknownProject = true;
+      // Skip candidate ONLY if it is known (explicitly configured or discovered) to belong to
+      // the exact same blocked Google Cloud project as an already-blocked slot.
+      let blockedByKnownSameProject = false;
+      for (const blockedSlot of blockedSlots) {
+        if (this.areSlotsKnownSameProject(blockedSlot, slot)) {
+          blockedByKnownSameProject = true;
           break;
         }
       }
-      if (blockedBySameOrUnknownProject) {
+      if (blockedByKnownSameProject) {
         continue;
       }
 
-      // Skip slots whose project already has all probe models in active quota cooldown
+      // Skip slots whose quota is already blocked across all probe models
       const unblockedModels = probeModels.filter(
-        (m) => !this.getActiveQuotaEntry(slot.projectId, m)
+        (m) => !this.getActiveQuotaForSlotModel(slot, m)
       );
       if (unblockedModels.length === 0) {
-        blockedProjects.set(slot.projectId, slot);
+        blockedSlots.push(slot);
+        blockedProjectIds.add(slot.projectId);
         failedEarlierSlot = true;
         continue;
       }
@@ -2113,7 +2556,7 @@ export class GeminiKeyManager {
           checkedAt: new Date(slot.lastProbeAt ?? this.now()).toISOString(),
           retryAfterMs: null,
           probeCount,
-          quotaExhaustedProjects: Array.from(blockedProjects.keys()),
+          quotaExhaustedProjects: Array.from(blockedProjectIds),
         };
       }
 
@@ -2133,7 +2576,7 @@ export class GeminiKeyManager {
                 config: {
                   abortSignal: signal,
                   maxOutputTokens: 2,
-                  temperature: 0,
+                  ...(model.startsWith("gemini-4-") ? {} : { temperature: 0 }),
                 },
               }),
             this.probeTimeoutMs,
@@ -2172,7 +2615,7 @@ export class GeminiKeyManager {
             checkedAt: nowIso(),
             retryAfterMs: null,
             probeCount,
-            quotaExhaustedProjects: Array.from(blockedProjects.keys()),
+            quotaExhaustedProjects: Array.from(blockedProjectIds),
           };
         } catch (err) {
           const classified = classifyGeminiError(err, this.getKnownSecrets(), this.now());
@@ -2190,23 +2633,21 @@ export class GeminiKeyManager {
           }
 
           if (classified.shouldMarkProjectMisconfigured) {
-            this.markProjectMisconfigured(slot.projectId, classified);
+            this.markProjectMisconfigured(slot, classified);
             slot.lastProbeAt = this.now();
             slot.lastProbeOk = false;
             slot.lastProbeModel = model;
             slot.lastProbeReason = classified.sanitizedReason;
-            blockedProjects.set(slot.projectId, slot);
+            blockedSlots.push(slot);
+            blockedProjectIds.add(slot.projectId);
             slotBlockedAsProject = true;
             failedEarlierSlot = true;
             break;
           }
 
           if (classified.shouldPauseDailyQuota) {
-            const duration = Math.min(
-              classified.retryDelayMs ?? this.dailyQuotaCooldownCapMs,
-              this.dailyQuotaCooldownCapMs
-            );
-            this.quotaMap.set(this.getQuotaKey(slot.projectId, model), {
+            const duration = this.computeDailyQuotaCooldownMs(classified.retryDelayMs);
+            this.recordQuotaForSlotModel(slot, model, {
               status: "daily_quota_exhausted",
               scope: "rpd",
               untilMs: this.now() + duration,
@@ -2215,7 +2656,7 @@ export class GeminiKeyManager {
             });
             minRetryAfterMs =
               minRetryAfterMs === null ? duration : Math.min(minRetryAfterMs, duration);
-            // Try next model on the same slot/project before marking project blocked
+            // Try next model on the same slot before marking slot blocked
             continue;
           }
 
@@ -2225,7 +2666,7 @@ export class GeminiKeyManager {
               classified.retryDelayMs ?? DEFAULT_RPM_COOLDOWN_MS,
               MAX_RPM_COOLDOWN_MS
             );
-            this.quotaMap.set(this.getQuotaKey(slot.projectId, model), {
+            this.recordQuotaForSlotModel(slot, model, {
               status: "rate_limited",
               scope,
               untilMs: this.now() + cooldownDuration,
@@ -2236,7 +2677,8 @@ export class GeminiKeyManager {
               minRetryAfterMs === null
                 ? cooldownDuration
                 : Math.min(minRetryAfterMs, cooldownDuration);
-            blockedProjects.set(slot.projectId, slot);
+            blockedSlots.push(slot);
+            blockedProjectIds.add(slot.projectId);
             slotBlockedAsProject = true;
             failedEarlierSlot = true;
             break;
@@ -2249,7 +2691,6 @@ export class GeminiKeyManager {
             classified.category === "network_error"
           ) {
             sawTemporaryUnavailable = true;
-            // Preserve the current slot rather than discarding it
             this.lockSlotForSession(sessionId, slot, "temporarily_unavailable");
             return {
               ok: false,
@@ -2264,19 +2705,20 @@ export class GeminiKeyManager {
               checkedAt: nowIso(),
               retryAfterMs: classified.retryDelayMs ?? 5_000,
               probeCount,
-              quotaExhaustedProjects: Array.from(blockedProjects.keys()),
+              quotaExhaustedProjects: Array.from(blockedProjectIds),
             };
           }
 
-          // Any other unexpected error during probe (e.g. 400): do not mark key invalid
+          // Any other unexpected error during probe (e.g. 400/404): do not mark key invalid
           sawTemporaryUnavailable = true;
           break;
         }
       }
 
       if (!slotFailedAsCredential && !slotBlockedAsProject) {
-        if (this.isProjectQuotaBlockedForAllModels(slot.projectId, probeModels)) {
-          blockedProjects.set(slot.projectId, slot);
+        if (this.isSlotQuotaBlockedForAllModels(slot, probeModels)) {
+          blockedSlots.push(slot);
+          blockedProjectIds.add(slot.projectId);
           failedEarlierSlot = true;
         }
       }
@@ -2308,14 +2750,15 @@ export class GeminiKeyManager {
       checkedAt: nowIso(),
       retryAfterMs: minRetryAfterMs,
       probeCount,
-      quotaExhaustedProjects: Array.from(blockedProjects.keys()),
+      quotaExhaustedProjects: Array.from(blockedProjectIds),
     };
   }
 
   /**
    * Acquires (or returns an existing) batch-level key lock for a batch scanning run.
-   * Captures the session's active slot ONCE so all images in a 6-image batch execute on
-   * the exact same credential without mid-batch rotation or per-image preflight checks.
+   * Captures a healthy, non-RPD-exhausted slot so concurrent images in a batch share one
+   * coordinated credential. If the pinned slot becomes RPD-exhausted or invalid, the lock
+   * atomically advances to the next eligible key so every request converges cleanly.
    */
   public acquireBatchLock(options: {
     sessionId: string;
@@ -2333,17 +2776,6 @@ export class GeminiKeyManager {
       preferredModels = [INTERACTIVE_MODEL, REASONING_MODEL],
     } = options;
 
-    const existing = this.batchLocks.get(batchId);
-    if (existing) {
-      const pinnedSlot = this.slots.find(
-        (s) => s.slot === existing.slot && s.fingerprint === existing.fingerprint
-      );
-      if (pinnedSlot) {
-        return existing;
-      }
-      this.batchLocks.delete(batchId);
-    }
-
     if (this.slots.length === 0) {
       throw createTaggedError(
         "Gemini AI service is not configured. Please add a Gemini API key in Settings > Secrets.",
@@ -2352,35 +2784,78 @@ export class GeminiKeyManager {
       );
     }
 
+    const existing = this.batchLocks.get(batchId);
+    if (existing) {
+      const pinnedSlot = this.slots.find(
+        (s) => s.slot === existing.slot && s.fingerprint === existing.fingerprint
+      );
+      if (
+        pinnedSlot &&
+        pinnedSlot.health === "healthy" &&
+        !this.getActiveConfigErrorForSlot(pinnedSlot) &&
+        !this.isSlotDailyQuotaExhaustedForAllModels(pinnedSlot, preferredModels)
+      ) {
+        return existing;
+      }
+      // Existing batch lock's slot is no longer usable -> atomically advance to next eligible slot
+      const replacement = this.findEligibleFailoverSlot(
+        pinnedSlot ?? null,
+        pinnedSlot ? new Set([pinnedSlot.slot]) : new Set<number>(),
+        preferredModels
+      );
+      if (replacement) {
+        existing.slot = replacement.slot;
+        existing.fingerprint = replacement.fingerprint;
+        existing.projectId = replacement.projectId;
+        existing.quotaExhaustedRecorded = true;
+        this.activeSlotNumber = replacement.slot;
+        this.lockSlotForSession(sessionId, replacement);
+        return existing;
+      }
+      // Keep existing snapshot if no healthy replacement exists yet so execution surfaces the real quota error
+      if (pinnedSlot) {
+        return existing;
+      }
+      this.batchLocks.delete(batchId);
+    }
+
     const sessionLock = this.getOrHydrateSessionLock(sessionId, cookieHint);
-    const preferredNum = sessionLock?.pendingNextSlot ?? sessionLock?.slot ?? null;
+    const preferredNum =
+      sessionLock?.pendingNextSlot ?? sessionLock?.slot ?? this.activeSlotNumber ?? null;
     let chosen: InternalKeySlot | null = this.findSlotByNumber(preferredNum);
 
-    // If preferred slot is unavailable/misconfigured or daily-quota-exhausted across all models,
-    // advance cleanly BEFORE starting the new batch (only cross-project for quota exhaustion).
+    const primaryModel = preferredModels[0];
     if (chosen) {
-      if (chosen.health !== "healthy" || this.getActiveProjectConfigError(chosen.projectId)) {
+      const chosenUnhealthy =
+        chosen.health !== "healthy" || Boolean(this.getActiveConfigErrorForSlot(chosen));
+      const chosenPrimaryExhausted = primaryModel
+        ? this.isSlotDailyQuotaExhaustedForModel(chosen, primaryModel)
+        : false;
+      const chosenAllExhausted = this.isSlotDailyQuotaExhaustedForAllModels(chosen, preferredModels);
+
+      if (chosenUnhealthy) {
         const failed = chosen;
-        chosen =
-          failed.health === "project_misconfigured"
-            ? this.findHealthyDistinctProjectSlot(failed, new Set([failed.slot]), preferredModels)
-            : this.selectCandidateSlot(new Set([failed.slot]));
-      } else if (
-        this.isProjectDailyQuotaExhaustedForAllModels(chosen.projectId, preferredModels)
-      ) {
-        const distinct = this.findHealthyDistinctProjectSlot(
-          chosen,
-          new Set([chosen.slot]),
+        chosen = this.findEligibleFailoverSlot(
+          failed.health === "project_misconfigured" ? failed : null,
+          new Set([failed.slot]),
           preferredModels
         );
-        if (distinct) {
-          chosen = distinct;
+      } else if (chosenPrimaryExhausted || chosenAllExhausted) {
+        const replacement = this.findEligibleFailoverSlot(
+          chosen,
+          new Set([chosen.slot]),
+          primaryModel ? [primaryModel] : preferredModels
+        );
+        if (replacement) {
+          chosen = replacement;
         }
       }
     }
 
     if (!chosen) {
-      chosen = this.selectCandidateSlot(new Set<number>());
+      chosen =
+        (primaryModel ? this.selectCandidateSlot(new Set<number>(), null, primaryModel) : null) ??
+        this.selectCandidateSlot(new Set<number>());
     }
 
     if (!chosen) {
@@ -2393,6 +2868,7 @@ export class GeminiKeyManager {
       );
     }
 
+    this.activeSlotNumber = chosen.slot;
     this.lockSlotForSession(sessionId, chosen);
 
     const snapshot: BatchLockSnapshot = {
@@ -2420,28 +2896,117 @@ export class GeminiKeyManager {
 
   private selectCandidateSlot(
     excludedSlots: Set<number>,
-    preferredSlotNumber?: number | null
+    preferredSlotNumber?: number | null,
+    model?: string
   ): InternalKeySlot | null {
+    const isEligible = (slot: InternalKeySlot | undefined): slot is InternalKeySlot => {
+      if (!slot) return false;
+      if (excludedSlots.has(slot.slot)) return false;
+      if (slot.health !== "healthy") return false;
+      if (this.getActiveConfigErrorForSlot(slot)) return false;
+      if (model && this.isSlotDailyQuotaExhaustedForModel(slot, model)) return false;
+      return true;
+    };
+
     const preferred = preferredSlotNumber ?? this.activeSlotNumber;
-    if (preferred !== null && !excludedSlots.has(preferred)) {
+    let coolingFallback: InternalKeySlot | null = null;
+
+    if (preferred !== null) {
       const active = this.slots.find((s) => s.slot === preferred);
-      if (
-        active &&
-        active.health === "healthy" &&
-        !this.getActiveProjectConfigError(active.projectId)
-      ) {
-        return active;
+      if (isEligible(active)) {
+        if (!model || !this.getActiveQuotaForSlotModel(active, model)) {
+          return active;
+        }
+        coolingFallback = active;
       }
     }
 
     for (const slot of this.slots) {
-      if (excludedSlots.has(slot.slot)) continue;
-      if (slot.health !== "healthy") continue;
-      if (this.getActiveProjectConfigError(slot.projectId)) continue;
+      if (!isEligible(slot)) continue;
+      if (model && this.getActiveQuotaForSlotModel(slot, model)) {
+        if (!coolingFallback) coolingFallback = slot;
+        continue;
+      }
       return slot;
     }
 
-    return null;
+    return coolingFallback;
+  }
+
+  /**
+   * Atomically coordinates failover when a slot hits RPD exhaustion, invalid credentials,
+   * or a project configuration error. Converges simultaneous concurrent requests onto ONE
+   * healthy replacement slot instead of double-skipping keys or racing on activeSlotNumber.
+   */
+  private advanceSlotOnFailure(params: {
+    failedSlot: InternalKeySlot;
+    model: string;
+    excludedSlots: Set<number>;
+    sessionId?: string;
+    activeBatchLock: BatchLockSnapshot | null;
+    skipSameProject: boolean;
+  }): InternalKeySlot | null {
+    const { failedSlot, model, excludedSlots, sessionId, activeBatchLock, skipSameProject } = params;
+
+    const isUsableReplacement = (candidate: InternalKeySlot | null): candidate is InternalKeySlot => {
+      if (!candidate) return false;
+      if (candidate.slot === failedSlot.slot) return false;
+      if (excludedSlots.has(candidate.slot)) return false;
+      if (candidate.health !== "healthy") return false;
+      if (this.getActiveConfigErrorForSlot(candidate)) return false;
+      if (skipSameProject && this.areSlotsKnownSameProject(failedSlot, candidate)) return false;
+      if (this.isSlotDailyQuotaExhaustedForModel(candidate, model)) return false;
+      return true;
+    };
+
+    // 1. If a concurrent request in the same batch ALREADY moved the batch lock to a usable slot, converge onto it!
+    if (activeBatchLock && activeBatchLock.slot !== failedSlot.slot) {
+      const alreadyMoved = this.findSlotByNumber(activeBatchLock.slot);
+      if (isUsableReplacement(alreadyMoved)) {
+        return alreadyMoved;
+      }
+    }
+
+    // 2. If another concurrent request ALREADY advanced global activeSlotNumber to a usable slot, converge onto it!
+    if (this.activeSlotNumber !== null && this.activeSlotNumber !== failedSlot.slot) {
+      const globalActive = this.findSlotByNumber(this.activeSlotNumber);
+      if (isUsableReplacement(globalActive)) {
+        if (activeBatchLock) {
+          activeBatchLock.slot = globalActive.slot;
+          activeBatchLock.fingerprint = globalActive.fingerprint;
+          activeBatchLock.projectId = globalActive.projectId;
+          activeBatchLock.quotaExhaustedRecorded = true;
+        }
+        if (sessionId) {
+          this.lockSlotForSession(sessionId, globalActive);
+        }
+        return globalActive;
+      }
+    }
+
+    // 3. Select the next eligible healthy slot in ascending priority order
+    const nextSlot = this.findEligibleFailoverSlot(
+      skipSameProject ? failedSlot : null,
+      excludedSlots,
+      [model]
+    );
+
+    if (nextSlot) {
+      if (this.activeSlotNumber === null || this.activeSlotNumber === failedSlot.slot) {
+        this.activeSlotNumber = nextSlot.slot;
+      }
+      if (activeBatchLock) {
+        activeBatchLock.slot = nextSlot.slot;
+        activeBatchLock.fingerprint = nextSlot.fingerprint;
+        activeBatchLock.projectId = nextSlot.projectId;
+        activeBatchLock.quotaExhaustedRecorded = true;
+      }
+      if (sessionId) {
+        this.lockSlotForSession(sessionId, nextSlot);
+      }
+    }
+
+    return nextSlot;
   }
 
   private markSlotUnavailable(
@@ -2463,53 +3028,98 @@ export class GeminiKeyManager {
   }
 
   private markProjectMisconfigured(
-    projectId: string,
+    slot: InternalKeySlot,
     classified: ClassifiedGeminiError
   ): void {
     const untilMs = this.now() + this.projectConfigCooldownMs;
-    this.projectConfigErrors.set(projectId, {
-      untilMs,
-      reason: classified.sanitizedReason,
-    });
 
-    for (const s of this.slots) {
-      if (s.projectId === projectId && s.health === "healthy") {
-        s.health = "project_misconfigured";
-        s.failureCategory = classified.category;
-        s.lastFailureReason = classified.sanitizedReason;
-        s.unavailableSince = this.now();
+    if (slot.projectScope !== "unverified") {
+      this.projectConfigErrors.set(slot.projectId, {
+        untilMs,
+        reason: classified.sanitizedReason,
+      });
+
+      for (const s of this.slots) {
+        if (
+          s.projectScope !== "unverified" &&
+          s.projectId === slot.projectId &&
+          s.health === "healthy"
+        ) {
+          s.health = "project_misconfigured";
+          s.failureCategory = classified.category;
+          s.lastFailureReason = classified.sanitizedReason;
+          s.unavailableSince = this.now();
+        }
       }
-    }
 
-    this.onEvent?.({
-      level: "error",
-      message: `[GeminiKeyManager] Project "${projectId}" marked misconfigured (${classified.sanitizedReason}); will not retry same-project credentials during cooldown.`,
-      category: classified.category,
-    });
+      this.onEvent?.({
+        level: "error",
+        message: `[GeminiKeyManager] Project "${slot.projectId}" marked misconfigured (${classified.sanitizedReason}); skipping same-project credentials during cooldown.`,
+        slot: slot.slot,
+        category: classified.category,
+      });
+    } else {
+      this.projectConfigErrors.set(`slot:${slot.fingerprint}`, {
+        untilMs,
+        reason: classified.sanitizedReason,
+      });
+      if (slot.health === "healthy") {
+        slot.health = "project_misconfigured";
+        slot.failureCategory = classified.category;
+        slot.lastFailureReason = classified.sanitizedReason;
+        slot.unavailableSince = this.now();
+      }
+
+      this.onEvent?.({
+        level: "error",
+        message: `[GeminiKeyManager] Slot ${slot.slot} (${slot.envVar}, ${slot.fingerprint}) reported project permission/config error (${classified.sanitizedReason}); marked unavailable during cooldown.`,
+        slot: slot.slot,
+        category: classified.category,
+      });
+    }
   }
 
+  /**
+   * Associates a Google Cloud project ID discovered from an upstream error payload ONLY with
+   * the specific slot that received that error (never smearing it onto other untagged slots).
+   * If another slot already shares that exact verified project ID, logs a shared-quota warning.
+   */
   private propagateDiscoveredProjectId(
     slot: InternalKeySlot,
     discoveredProjectId: string | null
   ): void {
     if (!discoveredProjectId || slot.explicitProjectId) return;
-    const oldProject = slot.projectId;
-    if (oldProject === discoveredProjectId) return;
+    if (slot.projectScope === "discovered" && slot.projectId === discoveredProjectId) return;
 
-    if (oldProject === DEFAULT_PROJECT_ID) {
-      slot.projectId = discoveredProjectId;
-      for (const other of this.slots) {
-        if (!other.explicitProjectId && other.projectId === DEFAULT_PROJECT_ID) {
-          other.projectId = discoveredProjectId;
+    slot.projectId = discoveredProjectId;
+    slot.projectScope = "discovered";
+
+    // Mirror any existing per-slot quota entries onto the discovered project entry
+    const prefix = `${slot.fingerprint}::`;
+    for (const [k, v] of Array.from(this.slotQuotaMap.entries())) {
+      if (k.startsWith(prefix)) {
+        const model = k.slice(prefix.length);
+        const projKey = this.getQuotaKey(discoveredProjectId, model);
+        const existingProj = this.getActiveQuotaEntry(discoveredProjectId, model);
+        if (!existingProj || existingProj.untilMs < v.untilMs) {
+          this.quotaMap.set(projKey, v);
         }
       }
-      for (const [k, v] of Array.from(this.quotaMap.entries())) {
-        if (k.startsWith(`${DEFAULT_PROJECT_ID}::`)) {
-          const model = k.slice(`${DEFAULT_PROJECT_ID}::`.length);
-          this.quotaMap.set(this.getQuotaKey(discoveredProjectId, model), v);
-          this.quotaMap.delete(k);
-        }
-      }
+    }
+
+    const sharedPeers = this.slots.filter(
+      (other) =>
+        other.slot !== slot.slot &&
+        other.projectScope !== "unverified" &&
+        other.projectId === discoveredProjectId
+    );
+    if (sharedPeers.length > 0) {
+      const peerList = sharedPeers.map((p) => `slot ${p.slot}`).join(", ");
+      this.onEvent?.({
+        level: "warn",
+        message: `[GeminiKeyManager] Shared Google Cloud project detected: slot ${slot.slot} shares ${discoveredProjectId} with ${peerList}. Google enforces Gemini quotas per project, so rotating between same-project keys cannot bypass project-level RPD quota.`,
+        slot: slot.slot,
+      });
     }
   }
 
@@ -2529,7 +3139,7 @@ export class GeminiKeyManager {
   }
 
   private checkEvoGuideCapacityGuard(
-    projectId: string
+    slot: InternalKeySlot
   ):
     | { allowed: true; preferSecondaryModel: boolean }
     | { allowed: false; retryAfterMs: number; reason: string } {
@@ -2570,7 +3180,7 @@ export class GeminiKeyManager {
       };
     }
 
-    const interactiveQuota = this.getActiveQuotaEntry(projectId, INTERACTIVE_MODEL);
+    const interactiveQuota = this.getActiveQuotaForSlotModel(slot, INTERACTIVE_MODEL);
     const preferSecondaryModel = scannerInFlight >= 3 || interactiveQuota !== null;
 
     this.evoguideRecentTimestamps.push(nowMs);
@@ -2579,14 +3189,16 @@ export class GeminiKeyManager {
 
   /**
    * Executes a managed Gemini request for both Scanner (`/api/vision-scan`, `/api/classify`,
-   * `/api/analyze-objects`) and EvoGuide (`/api/chat`, `/api/recycling-centers`):
-   * - Persistent per-session active-key locking across all pages and features
-   * - Batch-level key locking (`batchId`): all 6 concurrent images execute strictly on ONE
-   *   pinned slot with ZERO mid-batch credential rotation; simultaneous 429s record project
-   *   quota state idempotently and queue an independent project only for the NEXT batch
-   * - Individual credential failover on 401/403/400 API_KEY_INVALID or key restrictions
-   * - Project-aware per-model quota isolation (NEVER rotates keys within the same project)
-   * - Bounded retries with exponential backoff + jitter on 503 and short 429 RPM/TPM
+   * `/api/analyze-objects`, `/api/analyze`) and EvoGuide (`/api/chat`, `/api/recycling-centers`):
+   * - Automatic RPD exhaustion detection & immediate key failover across configured keys,
+   *   preserving the original payload, selected model, prompt, and image data
+   * - Per-key + verified-project quota tracking: skips RPD-exhausted keys immediately on
+   *   subsequent/concurrent requests and avoids wasteful rotation between keys known to share
+   *   the exact same Google Cloud project
+   * - Atomic concurrency-safe failover coordination across simultaneous single & batch scans
+   * - Credential failover on 401/400 API_KEY_INVALID/403 key restriction
+   * - Bounded jittered backoff on temporary 429 RPM/TPM, 503, and network errors without
+   *   permanently disabling keys or triggering unnecessary key rotation
    * - Strict abort propagation on timeout or client disconnect
    * - Scanner capacity protection when feature === "evoguide"
    */
@@ -2598,7 +3210,7 @@ export class GeminiKeyManager {
     const {
       feature,
       requestType,
-      preferredModels = [INTERACTIVE_MODEL, REASONING_MODEL],
+      preferredModels: rawPreferredModels,
       getTimeoutMs = getDefaultTimeoutForModel,
       parentSignal,
       sessionId,
@@ -2609,6 +3221,21 @@ export class GeminiKeyManager {
       extractUsage,
     } = options;
 
+    const isScannerRequest =
+      feature === "scanner" ||
+      requestType === "vision_scan" ||
+      requestType === "classify" ||
+      requestType === "analyze_objects";
+
+    const preferredModels: string[] =
+      rawPreferredModels && rawPreferredModels.length > 0
+        ? [...rawPreferredModels]
+        : isScannerRequest
+          ? [INTERACTIVE_MODEL]
+          : requestType === "advanced_reasoning"
+            ? [REASONING_MODEL]
+            : [INTERACTIVE_MODEL, REASONING_MODEL];
+
     if (this.slots.length === 0) {
       throw createTaggedError(
         "Gemini AI service is not configured. Please add a Gemini API key in Settings > Secrets.",
@@ -2617,13 +3244,15 @@ export class GeminiKeyManager {
       );
     }
 
-    const excludedSlots = new Set<number>();
+    const globalExcludedSlots = new Set<number>();
     const sessionLock = this.getOrHydrateSessionLock(sessionId, cookieHint);
-    const startingSessionSlotNum = sessionLock?.slot ?? null;
+    const startingSessionSlotNum = sessionLock?.slot ?? this.activeSlotNumber;
 
     let activeBatchLock: BatchLockSnapshot | null = null;
     let initialSlot: InternalKeySlot | null = null;
     let slotSwitched = false;
+
+    const primaryModel = preferredModels[0];
 
     if (batchId) {
       activeBatchLock = this.acquireBatchLock({
@@ -2637,29 +3266,25 @@ export class GeminiKeyManager {
           (s) => s.slot === activeBatchLock!.slot && s.fingerprint === activeBatchLock!.fingerprint
         ) ?? null;
     } else {
-      const preferredSlotNum = sessionLock?.pendingNextSlot ?? sessionLock?.slot ?? null;
-      initialSlot = this.selectCandidateSlot(excludedSlots, preferredSlotNum);
-
-      // If starting a NEW non-batch operation and the locked slot's project has ALL preferred
-      // models daily-quota-exhausted, switch ONLY if a genuinely distinct project is healthy.
-      if (
-        initialSlot &&
-        this.isProjectDailyQuotaExhaustedForAllModels(initialSlot.projectId, preferredModels)
-      ) {
-        const distinctSlot = this.findHealthyDistinctProjectSlot(
-          initialSlot,
-          new Set([initialSlot.slot]),
-          preferredModels
-        );
-        if (distinctSlot) {
-          initialSlot = distinctSlot;
-          slotSwitched = true;
-          this.lockSlotForSession(sessionId, distinctSlot);
-        }
-      }
+      const preferredSlotNum =
+        sessionLock?.pendingNextSlot ?? sessionLock?.slot ?? this.activeSlotNumber ?? null;
+      initialSlot =
+        (primaryModel
+          ? this.selectCandidateSlot(globalExcludedSlots, preferredSlotNum, primaryModel)
+          : null) ?? this.selectCandidateSlot(globalExcludedSlots, preferredSlotNum);
     }
 
     if (!initialSlot) {
+      const anyHealthyButExhausted = this.slots.some(
+        (s) => s.health === "healthy" && !this.getActiveConfigErrorForSlot(s)
+      );
+      if (anyHealthyButExhausted) {
+        throw createTaggedError(
+          "All configured Gemini API keys have exhausted their daily quota (RPD). Please retry after the daily quota resets or configure an additional API key from a separate Google Cloud project.",
+          429,
+          "QUOTA_EXHAUSTED"
+        );
+      }
       const anyMisconfigured = this.slots.find((s) => s.health === "project_misconfigured");
       throw createTaggedError(
         anyMisconfigured?.lastFailureReason ||
@@ -2669,11 +3294,7 @@ export class GeminiKeyManager {
       );
     }
 
-    if (
-      startingSessionSlotNum !== null &&
-      initialSlot.slot !== startingSessionSlotNum &&
-      !activeBatchLock
-    ) {
+    if (startingSessionSlotNum !== null && initialSlot.slot !== startingSessionSlotNum) {
       slotSwitched = true;
     }
     if (sessionId && !activeBatchLock) {
@@ -2682,60 +3303,27 @@ export class GeminiKeyManager {
 
     let preferSecondaryModel = false;
     if (feature === "evoguide") {
-      const guard = this.checkEvoGuideCapacityGuard(initialSlot.projectId);
+      const guard = this.checkEvoGuideCapacityGuard(initialSlot);
       if (!guard.allowed) {
         throw createTaggedError(guard.reason, 429, "EVOGUIDE_CAPACITY_GUARD");
       }
       preferSecondaryModel = guard.preferSecondaryModel;
     }
 
-    let orderedPreferred = [...preferredModels];
-    if (preferSecondaryModel && orderedPreferred.length > 1) {
-      orderedPreferred = [...orderedPreferred.slice(1), orderedPreferred[0]];
-    }
+    const orderedPreferred =
+      preferSecondaryModel && preferredModels.length > 1
+        ? [...preferredModels.slice(1), preferredModels[0]]
+        : [...preferredModels];
 
     let attempts = 0;
     let failovers = 0;
     let lastError: unknown = null;
     let currentSlot: InternalKeySlot = initialSlot;
+    let sawDailyQuotaExhaustion = false;
 
-    const eligibleModels = orderedPreferred.filter((m) => {
-      const q = this.getActiveQuotaEntry(currentSlot.projectId, m);
-      return !(q && q.status === "daily_quota_exhausted");
-    });
-
-    if (eligibleModels.length === 0) {
-      // Queue distinct project for next batch if batch-locked, never rotate mid-batch
-      if (activeBatchLock && !activeBatchLock.quotaExhaustedRecorded) {
-        activeBatchLock.quotaExhaustedRecorded = true;
-        const distinct = this.findHealthyDistinctProjectSlot(
-          currentSlot,
-          new Set([currentSlot.slot]),
-          preferredModels
-        );
-        if (distinct && sessionId) {
-          const rec = this.getOrHydrateSessionLock(sessionId, cookieHint);
-          if (rec) rec.pendingNextSlot = distinct.slot;
-        }
-      }
-      throw createTaggedError(
-        "Gemini API daily quota was exceeded on all configured models for this project. Please retry after the daily quota resets.",
-        429,
-        "QUOTA_EXHAUSTED"
-      );
-    }
-
-    const readyModels = eligibleModels.filter(
-      (m) => !this.getActiveQuotaEntry(currentSlot.projectId, m)
-    );
-    const coolingModels = eligibleModels.filter((m) =>
-      Boolean(this.getActiveQuotaEntry(currentSlot.projectId, m))
-    );
-    const modelOrder = [...readyModels, ...coolingModels];
-
-    for (let modelIdx = 0; modelIdx < modelOrder.length; modelIdx++) {
-      const model = modelOrder[modelIdx];
-      const hasMoreModels = modelIdx < modelOrder.length - 1;
+    for (let modelIdx = 0; modelIdx < orderedPreferred.length; modelIdx++) {
+      const model = orderedPreferred[modelIdx];
+      const hasMoreModels = modelIdx < orderedPreferred.length - 1;
       const supportsThinkingLow = model === REASONING_MODEL;
       const timeoutMs = getTimeoutMs(model);
       const maxTransientAttempts =
@@ -2745,44 +3333,117 @@ export class GeminiKeyManager {
             ? 2
             : 3;
 
+      const modelExcludedSlots = new Set<number>(globalExcludedSlots);
       let transientAttempt = 0;
+      let iterations = 0;
+      const maxIterations = Math.max(2, this.slots.length * (maxTransientAttempts + 2));
 
-      while (transientAttempt < maxTransientAttempts) {
+      // Resolve the starting eligible slot for this model before making any upstream call
+      let activeSlotForModel: InternalKeySlot | null = null;
+      if (activeBatchLock) {
+        const pinned = this.findSlotByNumber(activeBatchLock.slot);
+        if (
+          pinned &&
+          pinned.health === "healthy" &&
+          !this.getActiveConfigErrorForSlot(pinned) &&
+          !modelExcludedSlots.has(pinned.slot) &&
+          !this.isSlotDailyQuotaExhaustedForModel(pinned, model)
+        ) {
+          activeSlotForModel = pinned;
+        } else {
+          if (pinned && this.isSlotDailyQuotaExhaustedForModel(pinned, model)) {
+            sawDailyQuotaExhaustion = true;
+            modelExcludedSlots.add(pinned.slot);
+          }
+          activeSlotForModel = pinned
+            ? this.advanceSlotOnFailure({
+                failedSlot: pinned,
+                model,
+                excludedSlots: modelExcludedSlots,
+                sessionId,
+                activeBatchLock,
+                skipSameProject: true,
+              })
+            : this.selectCandidateSlot(modelExcludedSlots, currentSlot.slot, model);
+          if (activeSlotForModel && pinned && activeSlotForModel.slot !== pinned.slot) {
+            slotSwitched = true;
+          }
+        }
+      } else {
+        activeSlotForModel = this.selectCandidateSlot(modelExcludedSlots, currentSlot.slot, model);
+        if (activeSlotForModel && activeSlotForModel.slot !== currentSlot.slot) {
+          slotSwitched = true;
+        }
+      }
+
+      if (!activeSlotForModel) {
+        const anyRpd = this.slots.some(
+          (s) =>
+            s.health === "healthy" &&
+            !this.getActiveConfigErrorForSlot(s) &&
+            this.isSlotDailyQuotaExhaustedForModel(s, model)
+        );
+        if (anyRpd) {
+          sawDailyQuotaExhaustion = true;
+          lastError = createTaggedError(
+            "All configured Gemini API keys have exhausted their daily quota (RPD) for this model.",
+            429,
+            "QUOTA_EXHAUSTED"
+          );
+        }
+        continue;
+      }
+
+      currentSlot = activeSlotForModel;
+
+      while (transientAttempt < maxTransientAttempts && iterations < maxIterations) {
+        iterations += 1;
+
         if (parentSignal?.aborted) {
           const abortErr = createTaggedError("Request cancelled by client.", 504, "TIMEOUT");
           abortErr.name = "AbortError";
           throw abortErr;
         }
 
-        // Batch-locked execution stays strictly pinned to activeBatchLock.slot!
-        const slot = activeBatchLock
-          ? currentSlot
-          : this.selectCandidateSlot(excludedSlots, currentSlot.slot);
-        if (!slot) {
-          throw (
-            lastError ??
-            createTaggedError(
-              "All configured Gemini API credentials are unavailable.",
-              403,
-              "AUTH_ERROR"
-            )
-          );
+        // Re-check immediately before calling upstream (catches concurrent RPD exhaustion!)
+        if (
+          currentSlot.health !== "healthy" ||
+          this.getActiveConfigErrorForSlot(currentSlot) ||
+          this.isSlotDailyQuotaExhaustedForModel(currentSlot, model)
+        ) {
+          if (this.isSlotDailyQuotaExhaustedForModel(currentSlot, model)) {
+            sawDailyQuotaExhaustion = true;
+          }
+          modelExcludedSlots.add(currentSlot.slot);
+          const nextSlot = this.advanceSlotOnFailure({
+            failedSlot: currentSlot,
+            model,
+            excludedSlots: modelExcludedSlots,
+            sessionId,
+            activeBatchLock,
+            skipSameProject: currentSlot.health !== "unavailable",
+          });
+          if (!nextSlot) {
+            if (sawDailyQuotaExhaustion) {
+              lastError = createTaggedError(
+                "All configured Gemini API keys have exhausted their daily quota (RPD).",
+                429,
+                "QUOTA_EXHAUSTED"
+              );
+            }
+            break;
+          }
+          slotSwitched = true;
+          currentSlot = nextSlot;
+          transientAttempt = 0;
+          continue;
         }
-        currentSlot = slot;
 
-        const quotaEntry = this.getActiveQuotaEntry(slot.projectId, model);
-        if (quotaEntry?.status === "daily_quota_exhausted") {
-          lastError = createTaggedError(
-            quotaEntry.lastErrorReason || "Daily project/model Gemini API quota exhausted.",
-            429,
-            "QUOTA_EXHAUSTED"
-          );
-          break;
-        }
-
-        if (!sessionId) {
+        const slot = currentSlot;
+        if (!sessionId && this.activeSlotNumber === null) {
           this.activeSlotNumber = slot.slot;
         }
+
         const ai = this.getOrCreateClient(slot);
         attempts += 1;
         slot.totalRequests += 1;
@@ -2819,8 +3480,9 @@ export class GeminiKeyManager {
           slot.lastProbeOk = true;
           slot.lastProbeModel = model;
           slot.lastProbeReason = null;
+          this.activeSlotNumber = slot.slot;
 
-          if (sessionId && !activeBatchLock) {
+          if (sessionId) {
             this.lockSlotForSession(sessionId, slot);
           }
 
@@ -2862,26 +3524,25 @@ export class GeminiKeyManager {
             reason: classified.sanitizedReason,
           };
 
-          // 1. Individual credential failure -> mark slot unavailable
+          // 1. Individual invalid/revoked/restricted credential -> mark unavailable and fail over immediately
           if (classified.shouldFailoverCredential) {
             this.markSlotUnavailable(slot, classified);
-            excludedSlots.add(slot.slot);
-            const nextSlot = this.selectCandidateSlot(excludedSlots);
-
-            if (activeBatchLock) {
-              // Batch stays strictly pinned (no 6 simultaneous rotations); advance session for NEXT batch
-              if (nextSlot && sessionId) {
-                const rec = this.getOrHydrateSessionLock(sessionId, cookieHint);
-                if (rec) rec.pendingNextSlot = nextSlot.slot;
-              }
-              throw err;
-            }
+            globalExcludedSlots.add(slot.slot);
+            modelExcludedSlots.add(slot.slot);
+            const nextSlot = this.advanceSlotOnFailure({
+              failedSlot: slot,
+              model,
+              excludedSlots: modelExcludedSlots,
+              sessionId,
+              activeBatchLock,
+              skipSameProject: false,
+            });
 
             if (nextSlot) {
               failovers += 1;
               slotSwitched = true;
               currentSlot = nextSlot;
-              this.lockSlotForSession(sessionId, nextSlot);
+              transientAttempt = 0;
               this.onEvent?.({
                 level: "warn",
                 message: `[GeminiKeyManager] Failing over from slot ${slot.slot} to slot ${nextSlot.slot} after credential failure (${classified.category}).`,
@@ -2896,112 +3557,111 @@ export class GeminiKeyManager {
             throw err;
           }
 
-          // 2. Project-level config error -> mark project misconfigured; NEVER thrash same-project keys
+          // 2. Project-level permission/config error -> mark project/slot misconfigured; fail over only to non-same-project slot
           if (classified.shouldMarkProjectMisconfigured) {
-            this.markProjectMisconfigured(slot.projectId, classified);
-            excludedSlots.add(slot.slot);
-            const diffProjectSlot = this.findHealthyDistinctProjectSlot(
-              slot,
-              excludedSlots,
-              orderedPreferred
-            );
-
-            if (activeBatchLock) {
-              if (diffProjectSlot && sessionId) {
-                const rec = this.getOrHydrateSessionLock(sessionId, cookieHint);
-                if (rec) rec.pendingNextSlot = diffProjectSlot.slot;
+            this.markProjectMisconfigured(slot, classified);
+            globalExcludedSlots.add(slot.slot);
+            modelExcludedSlots.add(slot.slot);
+            for (const other of this.slots) {
+              if (this.areSlotsKnownSameProject(slot, other)) {
+                globalExcludedSlots.add(other.slot);
+                modelExcludedSlots.add(other.slot);
               }
-              throw err;
             }
+            const nextSlot = this.advanceSlotOnFailure({
+              failedSlot: slot,
+              model,
+              excludedSlots: modelExcludedSlots,
+              sessionId,
+              activeBatchLock,
+              skipSameProject: true,
+            });
 
-            if (diffProjectSlot) {
+            if (nextSlot) {
               failovers += 1;
               slotSwitched = true;
-              currentSlot = diffProjectSlot;
-              this.lockSlotForSession(sessionId, diffProjectSlot);
+              currentSlot = nextSlot;
+              transientAttempt = 0;
+              this.onEvent?.({
+                level: "warn",
+                message: `[GeminiKeyManager] Failing over from slot ${slot.slot} to slot ${nextSlot.slot} after project permission/config error.`,
+                feature,
+                requestType,
+                model,
+                slot: nextSlot.slot,
+                category: classified.category,
+              });
               continue;
             }
             throw err;
           }
 
-          // 3. HTTP 400 malformed request -> abort immediately, never rotate or retry
+          // 3. HTTP 404 model access / not found -> report cleanly or try next model; NEVER treat as quota exhaustion or disable key
+          if (classified.category === "model_access_error") {
+            break;
+          }
+
+          // 4. HTTP 400 malformed request -> abort immediately, never rotate or retry
           if (classified.category === "invalid_request") {
             throw err;
           }
 
-          // 4. Daily quota (RPD) exhausted -> pause (projectId, model); NEVER rotate same-project or mid-batch
+          // 5. Daily quota (RPD) exhausted -> mark key unavailable until reset and IMMEDIATELY switch to next eligible key!
           if (classified.shouldPauseDailyQuota) {
-            const duration = Math.min(
-              classified.retryDelayMs ?? this.dailyQuotaCooldownCapMs,
-              this.dailyQuotaCooldownCapMs
-            );
-            const existingQuota = this.getActiveQuotaEntry(slot.projectId, model);
-            if (!existingQuota || existingQuota.status !== "daily_quota_exhausted") {
-              this.quotaMap.set(this.getQuotaKey(slot.projectId, model), {
-                status: "daily_quota_exhausted",
-                scope: "rpd",
-                untilMs: this.now() + duration,
-                lastQuotaMetric: classified.quotaMetric,
-                lastErrorReason: classified.sanitizedReason,
+            sawDailyQuotaExhaustion = true;
+            const duration = this.computeDailyQuotaCooldownMs(classified.retryDelayMs);
+            const resetUntilMs = this.now() + duration;
+            this.recordQuotaForSlotModel(slot, model, {
+              status: "daily_quota_exhausted",
+              scope: "rpd",
+              untilMs: resetUntilMs,
+              lastQuotaMetric: classified.quotaMetric,
+              lastErrorReason: classified.sanitizedReason,
+            });
+
+            modelExcludedSlots.add(slot.slot);
+            for (const other of this.slots) {
+              if (this.areSlotsKnownSameProject(slot, other)) {
+                modelExcludedSlots.add(other.slot);
+              }
+            }
+
+            const nextSlot = this.advanceSlotOnFailure({
+              failedSlot: slot,
+              model,
+              excludedSlots: modelExcludedSlots,
+              sessionId,
+              activeBatchLock,
+              skipSameProject: true,
+            });
+
+            if (nextSlot) {
+              failovers += 1;
+              slotSwitched = true;
+              currentSlot = nextSlot;
+              transientAttempt = 0;
+              this.onEvent?.({
+                level: "warn",
+                message: `[GeminiKeyManager] Slot ${slot.slot} (${slot.fingerprint}) reached RPD quota on ${model} (paused until ${new Date(resetUntilMs).toISOString()}); automatically switching to slot ${nextSlot.slot} (${nextSlot.fingerprint}).`,
+                feature,
+                requestType,
+                model,
+                slot: nextSlot.slot,
+                category: classified.category,
               });
+              continue;
             }
 
-            const allModelsExhausted = this.isProjectDailyQuotaExhaustedForAllModels(
-              slot.projectId,
-              orderedPreferred
-            );
-
-            if (activeBatchLock) {
-              // Batch stays strictly pinned! Record once and queue distinct project ONLY for next batch.
-              if (allModelsExhausted && !activeBatchLock.quotaExhaustedRecorded) {
-                activeBatchLock.quotaExhaustedRecorded = true;
-                const distinct = this.findHealthyDistinctProjectSlot(
-                  slot,
-                  new Set([slot.slot]),
-                  orderedPreferred
-                );
-                if (distinct && sessionId) {
-                  const rec = this.getOrHydrateSessionLock(sessionId, cookieHint);
-                  if (rec) rec.pendingNextSlot = distinct.slot;
-                  this.onEvent?.({
-                    level: "warn",
-                    message: `[GeminiKeyManager] Batch ${activeBatchLock.batchId} hit project quota on ${slot.projectId}; keeping current batch pinned to slot ${slot.slot} and queuing distinct-project slot ${distinct.slot} (${distinct.projectId}) for next batch.`,
-                    feature,
-                    requestType,
-                    model,
-                    slot: slot.slot,
-                    category: classified.category,
-                  });
-                }
-              }
-              break;
-            }
-
-            if (allModelsExhausted) {
-              const distinct = this.findHealthyDistinctProjectSlot(
-                slot,
-                new Set([slot.slot]),
-                orderedPreferred
-              );
-              if (distinct) {
-                // Queue next independent project for subsequent operations without rotating mid-call
-                // unless this is a single interactive request with another verified project available.
-                if (sessionId) {
-                  const rec = this.getOrHydrateSessionLock(sessionId, cookieHint);
-                  if (rec) rec.pendingNextSlot = distinct.slot;
-                }
-              }
-            }
+            // No other eligible key for this model -> break to try next model in orderedPreferred (if any)
             break;
           }
 
-          // 5. Temporary 429 RPM/TPM rate limit -> backoff with jitter respecting Retry-After on SAME key; NEVER rotate keys
+          // 6. Temporary 429 RPM/TPM rate limit -> bounded backoff with jitter on SAME key; NEVER permanently disable key
           if (classified.shouldCooldownRateLimit) {
             const scope = classified.category === "quota_tpm" ? "tpm" : "rpm";
             const providerWait = classified.retryDelayMs;
 
             if (
-              !activeBatchLock &&
               transientAttempt < maxTransientAttempts - 1 &&
               (providerWait === null || providerWait <= 5_000)
             ) {
@@ -3020,35 +3680,22 @@ export class GeminiKeyManager {
               providerWait ?? DEFAULT_RPM_COOLDOWN_MS,
               MAX_RPM_COOLDOWN_MS
             );
-            this.quotaMap.set(this.getQuotaKey(slot.projectId, model), {
+            this.recordQuotaForSlotModel(slot, model, {
               status: "rate_limited",
               scope,
               untilMs: this.now() + cooldownDuration,
               lastQuotaMetric: classified.quotaMetric,
               lastErrorReason: classified.sanitizedReason,
             });
-
-            if (activeBatchLock && !activeBatchLock.quotaExhaustedRecorded) {
-              activeBatchLock.quotaExhaustedRecorded = true;
-              const distinct = this.findHealthyDistinctProjectSlot(
-                slot,
-                new Set([slot.slot]),
-                orderedPreferred
-              );
-              if (distinct && sessionId) {
-                const rec = this.getOrHydrateSessionLock(sessionId, cookieHint);
-                if (rec) rec.pendingNextSlot = distinct.slot;
-              }
-            }
             break;
           }
 
-          // 6. Timeout -> brief model cooldown; move to next model if available; NEVER rotate keys
+          // 7. Timeout -> brief model cooldown; move to next model if available; NEVER rotate keys
           if (classified.category === "timeout") {
             if (parentSignal?.aborted) {
               throw err;
             }
-            this.quotaMap.set(this.getQuotaKey(slot.projectId, model), {
+            this.recordQuotaForSlotModel(slot, model, {
               status: "rate_limited",
               scope: "rpm",
               untilMs: this.now() + 20_000,
@@ -3058,7 +3705,7 @@ export class GeminiKeyManager {
             break;
           }
 
-          // 7. Transient 503 / network -> bounded exponential backoff with jitter on SAME key
+          // 8. Transient 503 / network -> bounded exponential backoff with jitter on SAME key; NEVER rotate keys
           if (classified.isRetryableTransient && transientAttempt < maxTransientAttempts - 1) {
             const waitMs = this.computeBackoffWithJitterMs(
               transientAttempt,
@@ -3075,6 +3722,19 @@ export class GeminiKeyManager {
         } finally {
           releaseInFlight();
         }
+      }
+    }
+
+    if (sawDailyQuotaExhaustion) {
+      const classifiedLast = lastError
+        ? classifyGeminiError(lastError, this.getKnownSecrets(), this.now())
+        : null;
+      if (!classifiedLast || classifiedLast.category === "quota_rpd") {
+        throw createTaggedError(
+          "All configured Gemini API keys have exhausted their daily quota (RPD). Please retry after the daily quota resets.",
+          429,
+          "QUOTA_EXHAUSTED"
+        );
       }
     }
 
@@ -3108,6 +3768,7 @@ export class GeminiKeyManager {
     this.projectConfigErrors.clear();
     if (options?.clearQuotas) {
       this.quotaMap.clear();
+      this.slotQuotaMap.clear();
     }
     this.batchLocks.clear();
     const firstHealthy = this.slots.find((s) => s.health === "healthy");
@@ -3122,19 +3783,66 @@ export class GeminiKeyManager {
     this.syncFromEnv();
     const nowMs = this.now();
 
-    for (const projectId of Array.from(this.projectConfigErrors.keys())) {
-      this.getActiveProjectConfigError(projectId);
+    for (const key of Array.from(this.projectConfigErrors.keys())) {
+      if (key.startsWith("slot:")) {
+        const entry = this.projectConfigErrors.get(key);
+        if (entry && entry.untilMs <= nowMs) {
+          this.projectConfigErrors.delete(key);
+        }
+      } else {
+        this.getActiveProjectConfigError(key);
+      }
     }
 
     const quotaStatus: ProjectModelQuotaStatus[] = [];
+    const seenVerifiedKeys = new Set<string>();
+
+    // 1. Verified project-level quota entries
     for (const [key, entry] of Array.from(this.quotaMap.entries())) {
       const [projectId, model] = key.split("::");
       if (entry.untilMs <= nowMs) {
         this.quotaMap.delete(key);
         continue;
       }
+      seenVerifiedKeys.add(key);
       quotaStatus.push({
         projectId,
+        model,
+        status: entry.status,
+        quotaScope: entry.scope,
+        cooldownUntil: new Date(entry.untilMs).toISOString(),
+        remainingCooldownMs: Math.max(0, entry.untilMs - nowMs),
+        lastQuotaMetric: entry.lastQuotaMetric,
+        lastErrorReason: entry.lastErrorReason,
+      });
+    }
+
+    // 2. Per-slot quota entries (for unverified/slot-scoped keys not already represented by a verified project entry)
+    const fpToSlot = new Map<string, InternalKeySlot>();
+    for (const s of this.slots) {
+      fpToSlot.set(s.fingerprint, s);
+    }
+
+    for (const [key, entry] of Array.from(this.slotQuotaMap.entries())) {
+      const sepIdx = key.indexOf("::");
+      if (sepIdx < 0) continue;
+      const fp = key.slice(0, sepIdx);
+      const model = key.slice(sepIdx + 2);
+      if (entry.untilMs <= nowMs) {
+        this.slotQuotaMap.delete(key);
+        continue;
+      }
+      const slotObj = fpToSlot.get(fp);
+      if (!slotObj) continue;
+      if (
+        slotObj.projectScope !== "unverified" &&
+        seenVerifiedKeys.has(this.getQuotaKey(slotObj.projectId, model))
+      ) {
+        continue;
+      }
+      quotaStatus.push({
+        projectId: slotObj.projectId,
+        slot: slotObj.slot,
         model,
         status: entry.status,
         quotaScope: entry.scope,
@@ -3161,22 +3869,46 @@ export class GeminiKeyManager {
         ? this.slots.find((s) => s.slot === this.activeSlotNumber) ?? null
         : null;
 
-    const slotsStatus: SanitizedKeySlotStatus[] = this.slots.map((s) => ({
-      slot: s.slot,
-      envVar: s.envVar,
-      fingerprint: s.fingerprint,
-      projectId: s.projectId,
-      health: s.health,
-      isActive: activeSlotObj?.slot === s.slot,
-      failureCategory: s.failureCategory,
-      lastFailureReason: s.lastFailureReason,
-      unavailableSince: s.unavailableSince ? new Date(s.unavailableSince).toISOString() : null,
-      lastProbeAt: s.lastProbeAt ? new Date(s.lastProbeAt).toISOString() : null,
-      lastProbeOk: s.lastProbeOk,
-      lastProbeModel: s.lastProbeModel,
-      totalRequests: s.totalRequests,
-      consecutiveFailures: s.consecutiveFailures,
-    }));
+    const slotsStatus: SanitizedKeySlotStatus[] = this.slots.map((s) => {
+      const rpdModels = new Set<string>();
+      let maxResetMs: number | null = null;
+      const fpPrefix = `${s.fingerprint}::`;
+      for (const [k, entry] of this.slotQuotaMap.entries()) {
+        if (k.startsWith(fpPrefix) && entry.status === "daily_quota_exhausted" && entry.untilMs > nowMs) {
+          rpdModels.add(k.slice(fpPrefix.length));
+          maxResetMs = maxResetMs === null ? entry.untilMs : Math.max(maxResetMs, entry.untilMs);
+        }
+      }
+      if (s.projectScope !== "unverified") {
+        const projPrefix = `${s.projectId}::`;
+        for (const [k, entry] of this.quotaMap.entries()) {
+          if (k.startsWith(projPrefix) && entry.status === "daily_quota_exhausted" && entry.untilMs > nowMs) {
+            rpdModels.add(k.slice(projPrefix.length));
+            maxResetMs = maxResetMs === null ? entry.untilMs : Math.max(maxResetMs, entry.untilMs);
+          }
+        }
+      }
+
+      return {
+        slot: s.slot,
+        envVar: s.envVar,
+        fingerprint: s.fingerprint,
+        projectId: s.projectId,
+        projectScope: s.projectScope,
+        health: s.health,
+        isActive: activeSlotObj?.slot === s.slot,
+        rpdExhaustedModels: Array.from(rpdModels),
+        quotaResetAt: maxResetMs ? new Date(maxResetMs).toISOString() : null,
+        failureCategory: s.failureCategory,
+        lastFailureReason: s.lastFailureReason,
+        unavailableSince: s.unavailableSince ? new Date(s.unavailableSince).toISOString() : null,
+        lastProbeAt: s.lastProbeAt ? new Date(s.lastProbeAt).toISOString() : null,
+        lastProbeOk: s.lastProbeOk,
+        lastProbeModel: s.lastProbeModel,
+        totalRequests: s.totalRequests,
+        consecutiveFailures: s.consecutiveFailures,
+      };
+    });
 
     const unavailableCredentials = slotsStatus
       .filter((s) => s.health !== "healthy")
@@ -3205,6 +3937,7 @@ export class GeminiKeyManager {
       activeSlot: activeSlotObj?.slot ?? null,
       activeFingerprint: activeSlotObj?.fingerprint ?? null,
       activeProjectId: activeSlotObj?.projectId ?? null,
+      modelAvailability: this.getIndependentModelHealth(),
       duplicateSlotsSkipped: [...this.duplicateSlotsSkipped],
       invalidSlotsSkipped: [...this.invalidSlotsSkipped],
       unavailableCredentials,
@@ -3229,6 +3962,109 @@ export class GeminiKeyManager {
         },
         byRequestType: mapToRecord(this.usageByRequestType),
       },
+    };
+  }
+
+  /**
+   * Computes completely independent availability and quota state for a single Gemini model
+   * without letting another model's quota or failures interfere.
+   */
+  public getModelAvailability(model: string): IndependentModelAvailability {
+    this.syncFromEnv();
+    const nowMs = this.now();
+    const totalSlotsCount = this.slots.length;
+
+    if (totalSlotsCount === 0) {
+      return {
+        model,
+        available: false,
+        status: "not_configured",
+        cooldownUntil: null,
+        remainingCooldownMs: 0,
+        healthySlotsCount: 0,
+        totalSlotsCount: 0,
+      };
+    }
+
+    let healthySlotsCount = 0;
+    let availableSlotsCount = 0;
+    let rpdBlockedCount = 0;
+    let cooldownBlockedCount = 0;
+    let earliestResetMs: number | null = null;
+
+    for (const slot of this.slots) {
+      if (slot.health !== "healthy" || this.getActiveConfigErrorForSlot(slot)) {
+        continue;
+      }
+      healthySlotsCount += 1;
+      const quotaEntry = this.getActiveQuotaForSlotModel(slot, model);
+      if (!quotaEntry) {
+        availableSlotsCount += 1;
+        continue;
+      }
+      if (quotaEntry.status === "daily_quota_exhausted") {
+        rpdBlockedCount += 1;
+      } else {
+        cooldownBlockedCount += 1;
+      }
+      if (earliestResetMs === null || quotaEntry.untilMs < earliestResetMs) {
+        earliestResetMs = quotaEntry.untilMs;
+      }
+    }
+
+    if (availableSlotsCount > 0) {
+      return {
+        model,
+        available: true,
+        status: "available",
+        cooldownUntil: null,
+        remainingCooldownMs: 0,
+        healthySlotsCount,
+        totalSlotsCount,
+      };
+    }
+
+    if (healthySlotsCount === 0) {
+      return {
+        model,
+        available: false,
+        status: "unavailable",
+        cooldownUntil: null,
+        remainingCooldownMs: 0,
+        healthySlotsCount: 0,
+        totalSlotsCount,
+      };
+    }
+
+    const remainingCooldownMs =
+      earliestResetMs !== null ? Math.max(0, earliestResetMs - nowMs) : 0;
+    const status =
+      rpdBlockedCount > 0 && cooldownBlockedCount === 0
+        ? "quota_exhausted"
+        : cooldownBlockedCount > 0 && rpdBlockedCount === 0
+          ? "cooldown"
+          : "quota_exhausted";
+
+    return {
+      model,
+      available: false,
+      status,
+      cooldownUntil: earliestResetMs !== null ? new Date(earliestResetMs).toISOString() : null,
+      remainingCooldownMs,
+      healthySlotsCount,
+      totalSlotsCount,
+    };
+  }
+
+  /**
+   * Returns completely decoupled model health snapshots for:
+   * - flashLite (gemini-3.1-flash-lite — exclusive scanning model)
+   * - hydrogen (gemini-4-hydrogen — independent optional reasoning model)
+   */
+  public getIndependentModelHealth(): IndependentModelsHealth {
+    return {
+      flashLite: this.getModelAvailability(INTERACTIVE_MODEL),
+      hydrogen: this.getModelAvailability(REASONING_MODEL),
     };
   }
 }

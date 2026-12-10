@@ -168,11 +168,12 @@ export async function runIndependentWasteScanPipeline(
     assertNotCancelled(signal, isCancelled);
     const imageInput: DecodedImageSource = decoded;
 
-    // Launch Sobel edge extraction off-main-thread non-blocking so it NEVER delays YOLO or Gemini
+    // Launch off-main-thread Sobel (640px) and YOLO localization concurrently so neither blocks
+    // dispatching the Gemini Vision HTTP request once 1024px JPEG compression completes.
     const sobelStart = performance.now();
     const sobelPromise: Promise<SobelGradientMap | null> = reuseSobelMap
       ? Promise.resolve(reuseSobelMap)
-      : extractSobelMapFromImage(imageInput, 960)
+      : extractSobelMapFromImage(imageInput, 640)
           .then((map) => {
             if (telemetry) {
               telemetry.sobelMs = Number((performance.now() - sobelStart).toFixed(2));
@@ -181,12 +182,12 @@ export async function runIndependentWasteScanPipeline(
           })
           .catch(() => null);
 
-    // Run 1024px JPEG (0.85) compression AND off-main-thread YOLO localization concurrently
-    onStageChange?.(
-      isBn ? "YOLO লোকালাইজেশন ও ছবি প্রস্তুত হচ্ছে…" : "Running YOLO localization…"
-    );
+    const yoloPromise: Promise<YoloLocalizationResult | null> = reuseYoloResult
+      ? Promise.resolve(reuseYoloResult)
+      : runYoloLocalization(imageInput).catch(() => null);
+
     const compressStart = performance.now();
-    const compressPromise = compressImageForGemini(imageInput, 1024, 0.85).then((res) => {
+    const compressed = await compressImageForGemini(imageInput, 1024, 0.85).then((res) => {
       if (telemetry) {
         telemetry.compressMs = Number((performance.now() - compressStart).toFixed(2));
         telemetry.compressPayloadBytes = res.base64.length;
@@ -196,31 +197,8 @@ export async function runIndependentWasteScanPipeline(
       return res;
     });
 
-    const yoloPromise: Promise<YoloLocalizationResult | null> = reuseYoloResult
-      ? Promise.resolve(reuseYoloResult)
-      : runYoloLocalization(imageInput).catch(() => null);
-
-    const [compressOutcome, yoloOutcome] = await Promise.allSettled([
-      compressPromise,
-      yoloPromise,
-    ]);
-
-    // Checkpoint 3: After compression + YOLO localization
+    // Checkpoint 3: After compression (before network dispatch)
     assertNotCancelled(signal, isCancelled);
-
-    if (compressOutcome.status === "rejected") {
-      throw compressOutcome.reason instanceof Error
-        ? compressOutcome.reason
-        : new Error("Failed to prepare image for vision analysis.");
-    }
-
-    const compressed = compressOutcome.value;
-    const yoloResult = yoloOutcome.status === "fulfilled" ? yoloOutcome.value : null;
-    const yoloProposals = yoloResult?.proposals ?? [];
-
-    if (telemetry && yoloResult?.stageTiming) {
-      telemetry.dualYolo = yoloResult.stageTiming;
-    }
 
     const now = new Date();
     const scannedAtLabel = now.toLocaleString("en-US", {
@@ -240,12 +218,19 @@ export async function runIndependentWasteScanPipeline(
       ]);
     };
 
-    // Offline guard: never fabricate waste categories from YOLO proposals
+    // Offline guard: wait for local YOLO + Sobel, never fabricate waste categories from YOLO proposals
     if (!isOnline) {
       const offlineMsg = isBn
         ? "ইন্টারনেট সংযোগ বিচ্ছিন্ন। Gemini শ্রেণিবিন্যাসের জন্য সংযোগ প্রয়োজন।"
         : "Connection error.";
-      const sobelMap = await resolveSobelNonBlocking();
+      const [yoloResult, sobelMap] = await Promise.all([
+        yoloPromise,
+        resolveSobelNonBlocking(),
+      ]);
+      const yoloProposals = yoloResult?.proposals ?? [];
+      if (telemetry && yoloResult?.stageTiming) {
+        telemetry.dualYolo = yoloResult.stageTiming;
+      }
       assertNotCancelled(signal, isCancelled);
 
       const provisional = buildProvisionalUnclassifiedObjects(
@@ -294,24 +279,21 @@ export async function runIndependentWasteScanPipeline(
       };
     }
 
-    // Step 4: Dispatch Gemini Vision immediately with full image + class-free YOLO proposals
+    // Step 4: Dispatch Gemini Vision immediately while local YOLO + Sobel finish concurrently
     onStageChange?.(isBn ? "Gemini Vision বিশ্লেষণ…" : "Classifying with Gemini Vision…");
     let geminiResult: Awaited<ReturnType<typeof runGeminiVisionScan>> | null = null;
     let geminiError: string | null = null;
     let geminiErrorCode: string | null = null;
     let geminiHttpStatus: number | undefined;
 
-    try {
-      geminiResult = await runGeminiVisionScan({
-        imageBase64: compressed.base64,
-        mimeType: compressed.mimeType,
-        language,
-        yoloProposals,
-        batchId,
-        signal,
-        telemetry,
-      });
-    } catch (err) {
+    const geminiPromise = runGeminiVisionScan({
+      imageBase64: compressed.base64,
+      mimeType: compressed.mimeType,
+      language,
+      batchId,
+      signal,
+      telemetry,
+    }).catch((err: unknown) => {
       if (
         (err instanceof DOMException && err.name === "AbortError") ||
         signal?.aborted ||
@@ -330,9 +312,17 @@ export async function runIndependentWasteScanPipeline(
         geminiError = "AI service temporarily unavailable.";
         geminiErrorCode = "UNKNOWN_ERROR";
       }
+      return null;
+    });
+
+    const [resolvedGemini, yoloResult] = await Promise.all([geminiPromise, yoloPromise]);
+    geminiResult = resolvedGemini;
+    const yoloProposals = yoloResult?.proposals ?? [];
+    if (telemetry && yoloResult?.stageTiming) {
+      telemetry.dualYolo = yoloResult.stageTiming;
     }
 
-    // Checkpoint 4: After Gemini Vision response
+    // Checkpoint 4: After Gemini Vision + YOLO localizer settle
     assertNotCancelled(signal, isCancelled);
 
     const sobelMap = await resolveSobelNonBlocking();
@@ -511,120 +501,139 @@ export async function runGroupedBatchWasteScanPipeline(
   const localErrorsById = new Map<string, string>();
   const preparedValid: PreparedBatchImage[] = [];
 
-  // Phase 1: Independent per-image decode + 1024px compression + YOLO + non-blocking Sobel
-  const prepSettled = await Promise.all(
-    items.map(async (item): Promise<PreparedBatchImage | null> => {
-      assertNotCancelled(signal, isCancelled);
-      onItemStageChange?.(item.imageId, isBn ? "ছবি প্রস্তুত করা হচ্ছে…" : "Preparing image…");
-
-      let decoded: DecodedImageSource | null = null;
-      try {
-        const decodeStart = performance.now();
-        try {
-          decoded = await decodeImageOnce(item.imageUrl);
-        } catch (decodeErr) {
-          assertNotCancelled(signal, isCancelled);
-          const reason =
-            decodeErr instanceof Error && decodeErr.message
-              ? decodeErr.message
-              : isBn
-                ? "ছবিটি ডিকোড করা যায়নি। ফাইলটি ক্ষতিগ্রস্ত বা অসমর্থিত হতে পারে।"
-                : "Could not decode this image. The file may be corrupted or an unsupported format.";
-          localErrorsById.set(item.imageId, reason);
-          return null;
-        }
-
-        if (item.telemetry) {
-          item.telemetry.decodeMs = Number((performance.now() - decodeStart).toFixed(2));
-          item.telemetry.naturalWidth = decoded.naturalWidth;
-          item.telemetry.naturalHeight = decoded.naturalHeight;
-        }
-
-        assertNotCancelled(signal, isCancelled);
-        const imageInput: DecodedImageSource = decoded;
-
-        const sobelStart = performance.now();
-        const sobelPromise: Promise<SobelGradientMap | null> = extractSobelMapFromImage(
-          imageInput,
-          960
-        )
-          .then((map) => {
-            if (item.telemetry) {
-              item.telemetry.sobelMs = Number((performance.now() - sobelStart).toFixed(2));
-            }
-            return map;
-          })
-          .catch(() => null);
-
-        onItemStageChange?.(
-          item.imageId,
-          isBn ? "YOLO লোকালাইজেশন ও ছবি প্রস্তুত হচ্ছে…" : "Running YOLO localization…"
-        );
-
-        const compressStart = performance.now();
-        const compressPromise = compressImageForGemini(imageInput, 1024, 0.85).then((res) => {
-          if (item.telemetry) {
-            item.telemetry.compressMs = Number((performance.now() - compressStart).toFixed(2));
-            item.telemetry.compressPayloadBytes = res.base64.length;
-            item.telemetry.compressWidth = res.compressedWidth;
-            item.telemetry.compressHeight = res.compressedHeight;
-          }
-          return res;
-        });
-
-        const yoloPromise: Promise<YoloLocalizationResult | null> = runYoloLocalization(
-          imageInput
-        ).catch(() => null);
-
-        const [compressOutcome, yoloOutcome] = await Promise.allSettled([
-          compressPromise,
-          yoloPromise,
-        ]);
-
-        assertNotCancelled(signal, isCancelled);
-
-        if (compressOutcome.status === "rejected") {
-          const reason =
-            compressOutcome.reason instanceof Error
-              ? compressOutcome.reason.message
-              : "Failed to prepare image for vision analysis.";
-          localErrorsById.set(item.imageId, reason);
-          return null;
-        }
-
-        const compressed = compressOutcome.value;
-        const yoloResult = yoloOutcome.status === "fulfilled" ? yoloOutcome.value : null;
-        if (item.telemetry && yoloResult?.stageTiming) {
-          item.telemetry.dualYolo = yoloResult.stageTiming;
-        }
-
-        // Wait briefly for off-main-thread Sobel before closing the decoded ImageBitmap
-        const sobelMap = await Promise.race([
-          sobelPromise,
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 350)),
-        ]);
-
-        assertNotCancelled(signal, isCancelled);
-
-        return {
-          item,
-          compressed,
-          yoloResult,
-          sobelMap,
-          natW: compressed.naturalWidth || decoded.naturalWidth || 512,
-          natH: compressed.naturalHeight || decoded.naturalHeight || 512,
-        };
-      } finally {
-        decoded?.release?.();
-      }
-    })
-  );
-
-  for (const entry of prepSettled) {
-    if (entry) preparedValid.push(entry);
+  // Phase 1: Bounded-concurrency decode + 1024px JPEG compression so peak mobile decode RAM
+  // stays low and the single grouped Gemini request dispatches immediately without waiting on
+  // 6 queued local YOLO + Sobel passes.
+  interface PendingPreparedBatchImage extends PreparedBatchImage {
+    localCvPromise: Promise<void>;
   }
 
-  assertNotCancelled(signal, isCancelled);
+  const pendingValid: PendingPreparedBatchImage[] = [];
+  const BATCH_PREP_CONCURRENCY = 3;
+
+  const prepareSingleBatchItem = async (
+    item: GroupedBatchImageInput
+  ): Promise<PendingPreparedBatchImage | null> => {
+    assertNotCancelled(signal, isCancelled);
+    onItemStageChange?.(item.imageId, isBn ? "ছবি প্রস্তুত করা হচ্ছে…" : "Preparing image…");
+
+    let decoded: DecodedImageSource | null = null;
+    try {
+      const decodeStart = performance.now();
+      try {
+        decoded = await decodeImageOnce(item.imageUrl);
+      } catch (decodeErr) {
+        assertNotCancelled(signal, isCancelled);
+        const reason =
+          decodeErr instanceof Error && decodeErr.message
+            ? decodeErr.message
+            : isBn
+              ? "ছবিটি ডিকোড করা যায়নি। ফাইলটি ক্ষতিগ্রস্ত বা অসমর্থিত হতে পারে।"
+              : "Could not decode this image. The file may be corrupted or an unsupported format.";
+        localErrorsById.set(item.imageId, reason);
+        return null;
+      }
+
+      if (item.telemetry) {
+        item.telemetry.decodeMs = Number((performance.now() - decodeStart).toFixed(2));
+        item.telemetry.naturalWidth = decoded.naturalWidth;
+        item.telemetry.naturalHeight = decoded.naturalHeight;
+      }
+
+      assertNotCancelled(signal, isCancelled);
+      const imageInput: DecodedImageSource = decoded;
+
+      const compressStart = performance.now();
+      let compressed: Awaited<ReturnType<typeof compressImageForGemini>>;
+      try {
+        compressed = await compressImageForGemini(imageInput, 1024, 0.85);
+      } catch (compressErr) {
+        decoded?.release?.();
+        decoded = null;
+        assertNotCancelled(signal, isCancelled);
+        const reason =
+          compressErr instanceof Error
+            ? compressErr.message
+            : "Failed to prepare image for vision analysis.";
+        localErrorsById.set(item.imageId, reason);
+        return null;
+      }
+
+      if (item.telemetry) {
+        item.telemetry.compressMs = Number((performance.now() - compressStart).toFixed(2));
+        item.telemetry.compressPayloadBytes = compressed.base64.length;
+        item.telemetry.compressWidth = compressed.compressedWidth;
+        item.telemetry.compressHeight = compressed.compressedHeight;
+      }
+
+      assertNotCancelled(signal, isCancelled);
+
+      // Hand off ownership of `decoded` to the background local CV task (YOLO + 640px Sobel)
+      // which overlaps with the grouped Gemini HTTP request and ALWAYS releases `decoded` in finally.
+      const ownedDecoded = decoded;
+      decoded = null;
+
+      const entry: PendingPreparedBatchImage = {
+        item,
+        compressed,
+        yoloResult: null,
+        sobelMap: null,
+        natW: compressed.naturalWidth || ownedDecoded.naturalWidth || 512,
+        natH: compressed.naturalHeight || ownedDecoded.naturalHeight || 512,
+        localCvPromise: Promise.resolve(),
+      };
+
+      const sobelStart = performance.now();
+      entry.localCvPromise = (async () => {
+        try {
+          const [yoloRes, sobelRes] = await Promise.all([
+            runYoloLocalization(ownedDecoded).catch(() => null),
+            extractSobelMapFromImage(ownedDecoded, 640)
+              .then((map) => {
+                if (item.telemetry) {
+                  item.telemetry.sobelMs = Number((performance.now() - sobelStart).toFixed(2));
+                }
+                return map;
+              })
+              .catch(() => null),
+          ]);
+          entry.yoloResult = yoloRes;
+          entry.sobelMap = sobelRes;
+          if (item.telemetry && yoloRes?.stageTiming) {
+            item.telemetry.dualYolo = yoloRes.stageTiming;
+          }
+        } finally {
+          ownedDecoded.release?.();
+        }
+      })();
+
+      return entry;
+    } catch (err) {
+      decoded?.release?.();
+      throw err;
+    }
+  };
+
+  for (let i = 0; i < items.length; i += BATCH_PREP_CONCURRENCY) {
+    assertNotCancelled(signal, isCancelled);
+    const slice = items.slice(i, i + BATCH_PREP_CONCURRENCY);
+    const settledSlice = await Promise.all(slice.map((item) => prepareSingleBatchItem(item)));
+    for (const entry of settledSlice) {
+      if (entry) {
+        pendingValid.push(entry);
+        preparedValid.push(entry);
+      }
+    }
+  }
+
+  const allLocalCvDone = Promise.all(pendingValid.map((p) => p.localCvPromise));
+
+  try {
+    assertNotCancelled(signal, isCancelled);
+  } catch (cancelErr) {
+    void allLocalCvDone;
+    throw cancelErr;
+  }
 
   if (preparedValid.length === 0) {
     return {
@@ -699,6 +708,8 @@ export async function runGroupedBatchWasteScanPipeline(
   };
 
   if (!isOnline) {
+    await allLocalCvDone;
+    assertNotCancelled(signal, isCancelled);
     const offlineMsg = isBn
       ? "ইন্টারনেট সংযোগ বিচ্ছিন্ন। Gemini শ্রেণিবিন্যাসের জন্য সংযোগ প্রয়োজন।"
       : "Connection error.";
@@ -715,7 +726,8 @@ export async function runGroupedBatchWasteScanPipeline(
     };
   }
 
-  // Phase 2: ONE grouped synchronous multimodal Gemini request for all valid images
+  // Phase 2: ONE grouped synchronous multimodal Gemini request for all valid images,
+  // overlapped concurrently with off-main-thread YOLO localization & 640px Sobel edges.
   for (const prep of preparedValid) {
     onItemStageChange?.(
       prep.item.imageId,
@@ -742,19 +754,17 @@ export async function runGroupedBatchWasteScanPipeline(
   let geminiErrorCode = "UPSTREAM_ERROR";
   let geminiHttpStatus: number | undefined;
 
-  try {
-    batchGemini = await runGeminiVisionScanBatch({
-      images: preparedValid.map((prep) => ({
-        image_id: prep.item.imageId,
-        imageBase64: prep.compressed.base64,
-        mimeType: prep.compressed.mimeType,
-      })),
-      language,
-      batchId,
-      signal,
-      telemetryByImageId,
-    });
-  } catch (err) {
+  const batchGeminiPromise = runGeminiVisionScanBatch({
+    images: preparedValid.map((prep) => ({
+      image_id: prep.item.imageId,
+      imageBase64: prep.compressed.base64,
+      mimeType: prep.compressed.mimeType,
+    })),
+    language,
+    batchId,
+    signal,
+    telemetryByImageId,
+  }).catch((err: unknown) => {
     if (
       (err instanceof DOMException && err.name === "AbortError") ||
       signal?.aborted ||
@@ -773,7 +783,11 @@ export async function runGroupedBatchWasteScanPipeline(
       geminiError = "AI service temporarily unavailable.";
       geminiErrorCode = "UNKNOWN_ERROR";
     }
-  }
+    return null;
+  });
+
+  const [resolvedBatchGemini] = await Promise.all([batchGeminiPromise, allLocalCvDone]);
+  batchGemini = resolvedBatchGemini;
 
   assertNotCancelled(signal, isCancelled);
 

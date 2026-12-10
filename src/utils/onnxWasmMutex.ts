@@ -12,9 +12,21 @@
 
 import { recordOrtRuntimeConfig } from "./scanTelemetry";
 
-// Match installed onnxruntime-web@1.31.1 WASM binaries on jsDelivr CDN
-export const ORT_WASM_CDN_PATH =
-  "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
+/**
+ * Resolve same-origin ONNX Runtime WASM binaries hosted by EVO AI at /ort/
+ * so the scanner never fetches executable WASM/MJS code from external CDNs.
+ */
+export function resolveSameOriginOrtWasmPath(): string {
+  if (typeof globalThis !== "undefined" && "location" in globalThis) {
+    const origin = (globalThis as { location?: { origin?: string } }).location?.origin;
+    if (origin && origin !== "null") {
+      return `${origin.replace(/\/+$/, "")}/ort/`;
+    }
+  }
+  return "/ort/";
+}
+
+export const ORT_WASM_CDN_PATH = "/ort/";
 
 let wasmConfigured = false;
 
@@ -22,7 +34,7 @@ export function configureOnnxWasmEnvironment(ortModule: {
   env: { wasm: { wasmPaths?: unknown; numThreads?: number } };
 }): void {
   if (wasmConfigured) return;
-  ortModule.env.wasm.wasmPaths = ORT_WASM_CDN_PATH;
+  ortModule.env.wasm.wasmPaths = resolveSameOriginOrtWasmPath();
   // Avoid SharedArrayBuffer worker errors inside non-crossOriginIsolated preview iframes
   if (typeof globalThis !== "undefined" && !globalThis.crossOriginIsolated) {
     ortModule.env.wasm.numThreads = 1;

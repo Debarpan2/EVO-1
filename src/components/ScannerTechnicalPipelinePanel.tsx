@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp, Cpu, Layers, ScanLine, Sparkles } from "lucide-react";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion } from "motion/react";
 import type { Language } from "../types/eco";
 import type { LocalModelStatus, YoloLocalizationResult } from "../services/yolo";
 import type { SobelGradientMap } from "../utils/sobelEdgeDetector";

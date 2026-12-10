@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Camera,
@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useGeminiSession } from "../context/GeminiSessionContext";
+import { GeminiKeySwitcher } from "./GeminiKeySwitcher";
 import {
   MATERIAL_DATABASE,
   SAMPLE_WASTE_ITEMS,
@@ -178,6 +179,7 @@ interface ScannerSectionProps {
   onCloudScanSaved?: () => void;
   onNotify?: (notice: ToastInput) => void;
   fileInputRef: React.RefObject<HTMLInputElement | null>;
+  deactivateHandlerRef?: React.MutableRefObject<(() => void) | null>;
 }
 
 interface ActiveImageSource {
@@ -299,7 +301,7 @@ function countObjectsByCategory(
   return counts;
 }
 
-export function ScannerSection({
+export const ScannerSection = memo(function ScannerSection({
   language,
   isOnline = true,
   savedSessions,
@@ -324,6 +326,7 @@ export function ScannerSection({
   onCloudScanSaved,
   onNotify,
   fileInputRef,
+  deactivateHandlerRef,
 }: ScannerSectionProps) {
   const t = TRANSLATIONS[language];
   const isBn = language === "bn";
@@ -594,7 +597,25 @@ export function ScannerSection({
   }, []);
 
   useEffect(() => {
+    if (!deactivateHandlerRef) return;
+    deactivateHandlerRef.current = () => {
+      if (streamRef.current) {
+        stopCamera();
+      }
+    };
     return () => {
+      if (deactivateHandlerRef.current) {
+        deactivateHandlerRef.current = null;
+      }
+    };
+  }, [deactivateHandlerRef, stopCamera]);
+
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
       runCounterRef.current += 1;
       batchRunIdRef.current += 1;
       cancelInFlight();
@@ -605,12 +626,16 @@ export function ScannerSection({
       stopCamera();
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
       }
       for (const item of batchItemsRef.current) {
         if (item.isObjectUrl) {
           URL.revokeObjectURL(item.previewUrl);
         }
       }
+      sessionOriginalBlobByIdRef.current.clear();
+      batchBlobPromisesRef.current.clear();
+      batchBlobErrorsRef.current.clear();
     };
   }, [cancelInFlight, stopCamera]);
 
@@ -1135,7 +1160,7 @@ export function ScannerSection({
             }
             const input = decoded ?? session.imageThumbnailDataUrl;
             try {
-              const sobelOut = await extractSobelMapFromImage(input, 960).catch(() => null);
+              const sobelOut = await extractSobelMapFromImage(input, 640).catch(() => null);
               if (runCounterRef.current !== restoreRunId) {
                 return;
               }
@@ -1219,6 +1244,10 @@ export function ScannerSection({
       stopCamera();
       const candidateUrl = URL.createObjectURL(file);
       const decodeCheck = await verifyImageDecodable(candidateUrl);
+      if (!isMountedRef.current) {
+        URL.revokeObjectURL(candidateUrl);
+        return;
+      }
       if (!decodeCheck.ok) {
         URL.revokeObjectURL(candidateUrl);
         const errInfo = classifyScannerError(
@@ -3368,6 +3397,7 @@ export function ScannerSection({
                 <div
                   data-testid="gemini-preflight-status"
                   data-gemini-status={geminiSession.status}
+                  data-active-slot={geminiSession.activeSlot ?? ""}
                   role="status"
                   aria-live="polite"
                   className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
@@ -3388,6 +3418,12 @@ export function ScannerSection({
                     <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
                   )}
                   <span>{geminiSession.message}</span>
+                  {(geminiSession.activeSlot !== null || geminiSession.availableSlots.length > 0) && (
+                    <>
+                      <span aria-hidden="true" className="opacity-50">·</span>
+                      <GeminiKeySwitcher variant="scanner" />
+                    </>
+                  )}
                   {(geminiSession.status === "no_usable_key" ||
                     geminiSession.status === "temporarily_unavailable") && (
                     <button
@@ -4990,4 +5026,4 @@ export function ScannerSection({
       />
     </section>
   );
-}
+});

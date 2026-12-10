@@ -22,6 +22,13 @@ import {
 const GEMINI_ANALYZE_TIMEOUT_MS = 85_000;
 const GEMINI_VISION_SINGLE_CLIENT_TIMEOUT_MS = 32_000;
 const GEMINI_VISION_BATCH_CLIENT_TIMEOUT_MS = 65_000;
+const GEMINI_ACTIVE_SLOT_EVENT = "evo:gemini-active-slot";
+
+function notifyActiveGeminiSlot(slot: number | null | undefined): void {
+  if (typeof window === "undefined") return;
+  if (typeof slot !== "number" || !Number.isInteger(slot) || slot < 1 || slot > 5) return;
+  window.dispatchEvent(new CustomEvent(GEMINI_ACTIVE_SLOT_EVENT, { detail: { slot } }));
+}
 
 export class GeminiAnalysisError extends Error {
   readonly httpStatus?: number;
@@ -148,13 +155,22 @@ async function postAnalyzeObjectsOnce(params: {
 
     let data: {
       success?: boolean;
+      activeSlot?: number | null;
       analyses?: Array<Record<string, unknown>>;
+      items?: Array<Record<string, unknown>>;
+      objects?: Array<Record<string, unknown>>;
+      detections?: Array<Record<string, unknown>>;
       code?: string;
       error?: string;
     } = {};
 
     try {
-      data = (await response.json()) as typeof data;
+      const parsed = (await response.json()) as unknown;
+      if (Array.isArray(parsed)) {
+        data = { success: true, analyses: parsed as Array<Record<string, unknown>> };
+      } else if (parsed && typeof parsed === "object") {
+        data = parsed as typeof data;
+      }
     } catch {
       throw new GeminiAnalysisError(
         "Gemini analysis service returned an unreadable response.",
@@ -163,7 +179,17 @@ async function postAnalyzeObjectsOnce(params: {
       );
     }
 
-    if (!response.ok || !Array.isArray(data.analyses)) {
+    const resolvedAnalyses = Array.isArray(data.analyses)
+      ? data.analyses
+      : Array.isArray(data.items)
+        ? data.items
+        : Array.isArray(data.objects)
+          ? data.objects
+          : Array.isArray(data.detections)
+            ? data.detections
+            : null;
+
+    if (!response.ok || !resolvedAnalyses) {
       throw new GeminiAnalysisError(
         data.error ||
           (response.status === 429
@@ -174,7 +200,11 @@ async function postAnalyzeObjectsOnce(params: {
       );
     }
 
-    return data.analyses;
+    if (typeof data.activeSlot === "number") {
+      notifyActiveGeminiSlot(data.activeSlot);
+    }
+
+    return resolvedAnalyses;
   } catch (err) {
     if (err instanceof GeminiAnalysisError) {
       throw err;
@@ -531,7 +561,14 @@ export async function runGeminiVisionScan(params: {
 
     let data: Record<string, unknown> = {};
     try {
-      data = (await response.json()) as Record<string, unknown>;
+      const parsedJson = (await response.json()) as unknown;
+      if (Array.isArray(parsedJson)) {
+        data = { objects: parsedJson };
+      } else if (parsedJson && typeof parsedJson === "object") {
+        data = parsedJson as Record<string, unknown>;
+      } else {
+        throw new Error("Non-object JSON payload");
+      }
     } catch {
       throw new GeminiAnalysisError(
         "Invalid AI response.",
@@ -549,17 +586,50 @@ export async function runGeminiVisionScan(params: {
       throw new GeminiAnalysisError(mapped.message, response.status, mapped.code);
     }
 
-    if (!Array.isArray(data.objects)) {
-      throw new GeminiAnalysisError("Invalid AI response.", 502, "INVALID_JSON");
-    }
+    const firstImageResult =
+      Array.isArray(data.image_results) &&
+      data.image_results.length > 0 &&
+      data.image_results[0] &&
+      typeof data.image_results[0] === "object"
+        ? (data.image_results[0] as Record<string, unknown>)
+        : null;
 
-    const normalized = normalizeGeminiVisionScan(data);
+    const normalizedSource: Record<string, unknown> =
+      Array.isArray(data.objects) ||
+      Array.isArray(data.items) ||
+      Array.isArray(data.detections) ||
+      Array.isArray(data.results) ||
+      Array.isArray(data.o)
+        ? data
+        : firstImageResult &&
+            (Array.isArray(firstImageResult.objects) ||
+              Array.isArray(firstImageResult.items) ||
+              Array.isArray(firstImageResult.detections) ||
+              Array.isArray(firstImageResult.results))
+          ? {
+              ...data,
+              objects:
+                firstImageResult.objects ??
+                firstImageResult.items ??
+                firstImageResult.detections ??
+                firstImageResult.results,
+            }
+          : (() => {
+              throw new GeminiAnalysisError("Invalid AI response.", 502, "INVALID_JSON");
+            })();
+
+    const normalized = normalizeGeminiVisionScan(normalizedSource);
     if (data._perf && typeof data._perf === "object") {
       normalized.serverPerf = data._perf as GeminiVisionScanPayload["serverPerf"];
       if (params.telemetry) {
         params.telemetry.geminiServerPerf = normalized.serverPerf;
       }
     }
+    const reportedSlot =
+      typeof data.activeSlot === "number"
+        ? data.activeSlot
+        : normalized.serverPerf?.activeSlot;
+    notifyActiveGeminiSlot(reportedSlot);
     return normalized;
   } catch (err) {
     if (err instanceof GeminiAnalysisError) throw err;
@@ -687,6 +757,11 @@ export async function runGeminiVisionScanBatch(params: {
         }
       }
     }
+    const reportedBatchSlot =
+      typeof data.activeSlot === "number"
+        ? data.activeSlot
+        : normalized.serverPerf?.activeSlot;
+    notifyActiveGeminiSlot(reportedBatchSlot);
 
     return normalized;
   } catch (err) {

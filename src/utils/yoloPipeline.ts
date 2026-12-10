@@ -601,25 +601,55 @@ export function normalizeGeminiObjectAnalysis(
 ): GeminiObjectAnalysis {
   const obj = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
 
-  const str = (key: string, fallback = ""): string => {
-    const val = obj[key];
-    return typeof val === "string" && val.trim() ? val.trim() : fallback;
+  const str = (keys: readonly string[], fallback = ""): string => {
+    for (const key of keys) {
+      const val = obj[key];
+      if (typeof val === "string" && val.trim()) return val.trim();
+    }
+    return fallback;
   };
 
-  const strArray = (key: string, max = 5): string[] => {
-    const val = obj[key];
-    if (!Array.isArray(val)) return [];
-    return val
-      .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-      .map((s) => s.trim())
-      .slice(0, max);
+  const strArray = (keys: readonly string[], max = 5): string[] => {
+    for (const key of keys) {
+      const val = obj[key];
+      if (Array.isArray(val)) {
+        return val
+          .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+          .map((s) => s.trim())
+          .slice(0, max);
+      }
+      if (typeof val === "string" && val.trim()) {
+        return val
+          .split(/[;\n]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, max);
+      }
+    }
+    return [];
   };
 
-  const wasteClassification = str("wasteClassification", "Uncertain");
-  const rawMaterialType = str("materialType", "");
-  const uncertaintyNote = str("uncertaintyNote", "");
+  const bool = (keys: readonly string[], fallback = false): boolean => {
+    for (const key of keys) {
+      const val = obj[key];
+      if (typeof val === "boolean") return val;
+      if (typeof val === "string") {
+        const lower = val.trim().toLowerCase();
+        if (lower === "true" || lower === "yes") return true;
+        if (lower === "false" || lower === "no") return false;
+      }
+    }
+    return fallback;
+  };
+
+  const wasteClassification = str(
+    ["wasteClassification", "waste_classification", "classification", "stream"],
+    "Uncertain"
+  );
+  const rawMaterialType = str(["materialType", "material_type", "material"], "");
+  const uncertaintyNote = str(["uncertaintyNote", "uncertainty_note"], "");
   const isUncertain =
-    Boolean(obj.isUncertain) ||
+    bool(["isUncertain", "is_uncertain", "uncertain"], false) ||
     yoloObj.confidence < LOW_CONFIDENCE_THRESHOLD ||
     wasteClassification.toLowerCase().includes("uncertain") ||
     rawMaterialType.toLowerCase().includes("uncertain") ||
@@ -632,7 +662,7 @@ export function normalizeGeminiObjectAnalysis(
       : rawMaterialType;
 
   const dashboardCategory = mapToDashboardCategory(
-    obj.dashboardCategory,
+    obj.dashboardCategory ?? obj.dashboard_category ?? obj.category ?? obj.wasteCategory,
     wasteClassification,
     materialType,
     yoloObj.detectedClass
@@ -641,10 +671,13 @@ export function normalizeGeminiObjectAnalysis(
   return {
     objectId: yoloObj.objectId,
     detectedObjectName: yoloObj.displayLabel,
-    refinedTitle: str("refinedTitle", yoloObj.displayLabel),
+    refinedTitle: str(
+      ["refinedTitle", "refined_title", "label", "itemName", "item_name", "name", "title"],
+      yoloObj.displayLabel
+    ),
     materialType,
     materialDetails: str(
-      "materialDetails",
+      ["materialDetails", "material_details", "conditionNotes", "condition_notes", "explanation"],
       "Inspect physical labels, texture, or resin markings to confirm exact composition."
     ),
     uncertaintyNote:
@@ -656,33 +689,45 @@ export function normalizeGeminiObjectAnalysis(
     dashboardCategory,
     isUncertain,
     disposalInstructions: str(
-      "disposalInstructions",
+      ["disposalInstructions", "disposal_instructions", "disposalMethod", "disposal_method", "disposal"],
       "Check your local municipal waste guidelines before placing this item in recycling or general waste."
     ),
-    preparationSteps: strArray("preparationSteps", 4),
-    canBeRecycled: str("canBeRecycled", "Depends on local facility"),
+    preparationSteps: strArray(["preparationSteps", "preparation_steps", "steps"], 4),
+    canBeRecycled: str(
+      ["canBeRecycled", "can_be_recycled", "recyclability"],
+      "Depends on local facility"
+    ),
     howToRecycle: str(
-      "howToRecycle",
+      ["howToRecycle", "how_to_recycle"],
       "Clean and separate the primary material according to local collection stream rules."
     ),
-    specialCollectionRequired: Boolean(obj.specialCollectionRequired),
-    specialCollectionNote: str("specialCollectionNote", ""),
-    canBeReused: Boolean(obj.canBeReused),
-    reuseGuidance: str("reuseGuidance", ""),
+    specialCollectionRequired: bool(
+      ["specialCollectionRequired", "special_collection_required"],
+      false
+    ),
+    specialCollectionNote: str(["specialCollectionNote", "special_collection_note"], ""),
+    canBeReused: bool(["canBeReused", "can_be_reused"], false),
+    reuseGuidance: str(["reuseGuidance", "reuse_guidance", "reuseIdea", "reuse_idea"], ""),
     environmentalImpact: str(
-      "environmentalImpact",
+      ["environmentalImpact", "environmental_impact"],
       "Improper disposal can contribute to landfill volume or contaminate clean recycling streams."
     ),
     whyDisposalMatters: str(
-      "whyDisposalMatters",
+      ["whyDisposalMatters", "why_disposal_matters"],
       "Proper segregation keeps recoverable materials out of landfills and avoids batch contamination."
     ),
     howRecyclingHelps: str(
-      "howRecyclingHelps",
+      ["howRecyclingHelps", "how_recycling_helps"],
       "Reusing or recycling lowers demand for virgin raw materials and reduces waste processing strain."
     ),
-    practicalRecommendations: strArray("practicalRecommendations", 4),
-    hazardousWarning: str("hazardousWarning", ""),
+    practicalRecommendations: strArray(
+      ["practicalRecommendations", "practical_recommendations", "recommendations"],
+      4
+    ),
+    hazardousWarning: str(
+      ["hazardousWarning", "hazardous_warning", "hazardWarning", "hazard_warning"],
+      ""
+    ),
   };
 }
 

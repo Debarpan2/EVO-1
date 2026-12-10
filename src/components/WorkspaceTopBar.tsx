@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   Globe2,
@@ -39,6 +39,7 @@ interface WorkspaceTopBarProps {
   onOpenFaq: () => void;
   savedScansCount?: number;
   isOnline?: boolean;
+  onPrefetchSection?: (section: AppSectionId | "intelligence") => void;
 }
 
 const ACTION_ICONS: Record<QuickActionId, typeof ScanLine> = {
@@ -48,7 +49,7 @@ const ACTION_ICONS: Record<QuickActionId, typeof ScanLine> = {
   "saved-scans": History,
 };
 
-export function WorkspaceTopBar({
+export const WorkspaceTopBar = memo(function WorkspaceTopBar({
   language,
   activeSection,
   breadcrumbSegments,
@@ -64,6 +65,7 @@ export function WorkspaceTopBar({
   onOpenFaq,
   savedScansCount = 0,
   isOnline = true,
+  onPrefetchSection,
 }: WorkspaceTopBarProps) {
   const t = TRANSLATIONS[language];
   const isBn = language === "bn";
@@ -281,6 +283,8 @@ export function WorkspaceTopBar({
           <button
             type="button"
             onClick={() => onRunQuickAction("new-scan")}
+            onMouseEnter={() => onPrefetchSection?.("scanner")}
+            onFocus={() => onPrefetchSection?.("scanner")}
             data-testid="topbar-scan-cta"
             className="eco-btn inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--eco-emerald)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--eco-emerald-hover)]"
           >
@@ -291,6 +295,8 @@ export function WorkspaceTopBar({
           <button
             type="button"
             onClick={() => onSelectSection("dashboard")}
+            onMouseEnter={() => onPrefetchSection?.("dashboard")}
+            onFocus={() => onPrefetchSection?.("dashboard")}
             data-testid="topbar-dashboard-cta"
             className="eco-btn inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--eco-border)] bg-[var(--eco-surface)] px-3.5 py-1.5 text-xs font-semibold text-[var(--eco-ink)] hover:border-[var(--eco-emerald-text)] hover:text-[var(--eco-emerald-text)]"
           >
@@ -311,4 +317,4 @@ export function WorkspaceTopBar({
       </div>
     </header>
   );
-}
+});
