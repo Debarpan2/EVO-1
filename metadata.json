@@ -1,0 +1,11 @@
+{
+  "name": "EVO v4",
+  "description": "AI-powered waste identification, smart segregation guidance, interactive sustainability analytics, achievements, and nearby recycling centre finder.",
+  "requestFramePermissions": [
+    "camera",
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
